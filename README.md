@@ -9,7 +9,7 @@
 
 ## Quick start
 
-Requires Node.js 22.13+ and npm.
+Requires Node.js 24+ and npm.
 
 ```sh
 npm ci

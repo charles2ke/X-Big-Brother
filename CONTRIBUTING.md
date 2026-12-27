@@ -2,7 +2,7 @@
 
 ## Setup and checks
 
-Use Node.js 22.13+ and npm. Install the locked dependencies and run the local checks:
+Use Node.js 24+ and npm. Install the locked dependencies and run the local checks:
 
 ```sh
 npm ci
