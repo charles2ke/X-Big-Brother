@@ -43,6 +43,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build && npx cap sync android
+      - name: Install Android SDK 37
+        run: sdkmanager "platforms;android-37.0"
       - name: Build and test Android
         working-directory: android
         run: JAVA_HOME="$JAVA_HOME_21_X64" ./gradlew assembleDebug testDebugUnitTest lintDebug

@@ -88,7 +88,7 @@ Pushes to `main` publish `dist/` to GitHub Pages via `.github/workflows/pages.ym
 
 ## Android
 
-Requires Android Studio, JDK 21, and the Android SDK matching `android/variables.gradle` (compile/target SDK 36). Minimum Android version is 7.0 / API 24 with Android System WebView 89+; Android 10+ is recommended for both networks.
+Requires Android Studio, JDK 21, and the Android SDK matching `android/variables.gradle` (compile/target SDK 37). Minimum Android version is 7.0 / API 24 with Android System WebView 89+; Android 10+ is recommended for both networks.
 
 ```sh
 npm ci
@@ -111,7 +111,7 @@ Set `JAVA_HOME` to JDK 21 and `ANDROID_HOME` to your SDK, or configure an untrac
 
 ## iOS
 
-Requires macOS, Xcode with iOS 15+ SDK support compatible with Capacitor 9, and an Apple development team for physical-device signing. Linux cannot compile/sign the iOS app.
+Requires macOS, Xcode with Swift 6 and iOS 16+ SDK support compatible with Capacitor 9, and an Apple development team for physical-device signing. Linux cannot compile/sign the iOS app.
 
 ```sh
 npm ci
@@ -152,7 +152,7 @@ Before releasing, test on physical Android devices (usage granted/denied/revoked
 ### Production readiness scope
 
 - **Dependencies:** direct npm dependencies are pinned and locked; Dependabot checks npm, Gradle, and GitHub Actions weekly. CI fails on high or critical npm advisories.
-- **CI and security scanning:** pull requests run lint, unit/browser tests, builds, and native checks. GitHub CodeQL scheduled analysis covers JavaScript/TypeScript and native code.
+- **CI and security scanning:** pull requests run lint, unit/browser tests, builds, and native checks. GitHub CodeQL scheduled analysis covers JavaScript/TypeScript and native code. Swift analysis requires the `npm ci`, build, and `cap sync ios` steps before the iOS build; this native SPM setup is not yet confirmed as passing in the managed Swift scan.
 - **Secrets:** the app requires no credentials or runtime secrets. Release artifacts are unsigned; keep any future signing material in a secret store, never in the repository.
 - **Security review:** the app has no accounts, backend API, or database, so server authentication/authorization and database controls are not applicable. Android access is user-granted through system settings, and native bridge data is validated before display.
 - **Observability and environments:** centralized logs, metrics, service health endpoints, and server-side environment separation are not applicable to this offline client. Errors stay on-device and offer recovery; no error telemetry is sent.
