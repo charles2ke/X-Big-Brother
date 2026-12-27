@@ -28,6 +28,7 @@ The browser opens an honest unavailable-data state, because a web page cannot re
 | Build and run the iOS app | [iOS](#ios) |
 | Run checks locally | [Tests and CI](#tests-and-ci) |
 | Cut a release | [Publish packages and release](#publish-packages-and-release) |
+| Contribute | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Report a vulnerability | [SECURITY.md](SECURITY.md) |
 
 ## Using the dashboard
@@ -110,7 +111,7 @@ Set `JAVA_HOME` to JDK 21 and `ANDROID_HOME` to your SDK, or configure an untrac
 
 ## iOS
 
-Requires macOS, Xcode with iOS 15+ SDK support compatible with Capacitor 8, and an Apple development team for physical-device signing. Linux cannot compile/sign the iOS app.
+Requires macOS, Xcode with iOS 15+ SDK support compatible with Capacitor 9, and an Apple development team for physical-device signing. Linux cannot compile/sign the iOS app.
 
 ```sh
 npm ci
@@ -147,6 +148,17 @@ Unit tests cover formatting, UTC windows, aggregation, received/sent and foregro
 GitHub Actions runs these checks, Android build/unit tests/lint, and an unsigned iOS simulator build. The `playwright-report-and-screenshots` artifact contains HTML results and screenshot attachments for both viewports; `android-debug-apk` contains the installable debug build.
 
 Before releasing, test on physical Android devices (usage granted/denied/revoked, Wi-Fi/mobile activity, multiple SIMs, shared UIDs, refresh after permission changes) and iOS (Settings navigation, background/foreground, safe-area layout). The app has not been certified for store distribution; store disclosures, branding/signing, and device validation remain release responsibilities.
+
+### Production readiness scope
+
+- **Dependencies:** direct npm dependencies are pinned and locked; Dependabot checks npm, Gradle, and GitHub Actions weekly. CI fails on high or critical npm advisories.
+- **CI and security scanning:** pull requests run lint, unit/browser tests, builds, and native checks. GitHub CodeQL scheduled analysis covers JavaScript/TypeScript and native code.
+- **Secrets:** the app requires no credentials or runtime secrets. Release artifacts are unsigned; keep any future signing material in a secret store, never in the repository.
+- **Security review:** the app has no accounts, backend API, or database, so server authentication/authorization and database controls are not applicable. Android access is user-granted through system settings, and native bridge data is validated before display.
+- **Observability and environments:** centralized logs, metrics, service health endpoints, and server-side environment separation are not applicable to this offline client. Errors stay on-device and offer recovery; no error telemetry is sent.
+- **Performance and reliability:** server timeouts, retries, and graceful server shutdown are not applicable. Refresh failures can be retried, native reads run off the UI thread, and browser tests include a 300-app inventory. Real-device/OEM validation remains a release check.
+- **Documentation:** this README, [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) describe setup, architecture, release responsibilities, and vulnerability reporting. A `LICENSE` is intentionally not supplied until the maintainer selects the project’s legal terms.
+- **Releases:** tagged builds are versioned and include package checksums. A changelog is deferred until the first stable release; release artifacts are unsigned, iOS store publishing is not configured, and bit-for-bit reproducible builds are not claimed. Signed/store-ready distribution remains out of scope until release owners provide signing, disclosure, and device-validation decisions.
 
 ## Publish packages and release
 
