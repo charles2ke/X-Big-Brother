@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   analyze:
+    if: vars.CODEQL_ADVANCED_SETUP == 'true'
     permissions:
       contents: read
       security-events: write
