@@ -186,6 +186,7 @@ Android packages are **unsigned**: sign them with your own keystore before distr
 - `.github/workflows/ci.yml`: repeatable validation and screenshot artifacts.
 - `.github/workflows/pages.yml`: static web deployment to GitHub Pages.
 - `.github/workflows/release.yml`: tagged release packaging and publishing.
+- `.github/workflows/codeql.yml`: CodeQL analysis of Actions, JavaScript/TypeScript, Java/Kotlin, and Swift (pushes to `main`, pull requests, weekly, or manual).
 
 ## Privacy and security
 
