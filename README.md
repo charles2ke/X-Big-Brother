@@ -5,7 +5,7 @@
 ![Desktop traffic dashboard](docs/screenshots/desktop-traffic.png)
 
 > Playwright capture of **fictional demo data**, not a real device.
-> More views: [mobile traffic](docs/screenshots/mobile-traffic.png) · [desktop permissions](docs/screenshots/desktop-permissions.png) · [mobile permissions](docs/screenshots/mobile-permissions.png)
+> More views: [mobile traffic](docs/screenshots/mobile-traffic.png) · [desktop permissions](docs/screenshots/desktop-permissions.png) · [mobile permissions](docs/screenshots/mobile-permissions.png) · [desktop plan](docs/screenshots/desktop-plan.png) · [mobile plan](docs/screenshots/mobile-plan.png)
 
 ## Quick start
 
@@ -32,7 +32,7 @@ The browser opens an honest unavailable-data state, because a web page cannot re
 
 ## Using the dashboard
 
-- **Traffic overview** and **App permissions** are separate workspace views; the header always states whether you are seeing on-device, iOS-limited, browser-preview, or demo data.
+- **Traffic overview**, **App permissions**, and **Plan & history** are separate workspace views; the header always states whether you are seeing on-device, iOS-limited, browser-preview, or demo data.
 - **Last 7 / Last 30 days**, the **All networks / Wi-Fi / Mobile** filter, the **Received + sent / Received / Sent** direction filter, and the **All app states / Foreground / Background** filter apply to the chart, its insights, and the app list together. The Wi-Fi and Mobile cards always show received (↓) and sent (↑) bytes across all app states.
 - **App state** follows Android’s own classification: **Foreground** is traffic while an app was on screen or running a foreground service (such as music or navigation); everything else is **Background**. With a direction or app state selected, each app row shows the selection’s share of that app’s traffic.
 - Above the chart, insights show the **daily average** (today counts as a partial day), the **peak day**, either the received/sent split or the selected direction and app state’s share of all traffic, and with **All app states** the **background share**.
@@ -40,10 +40,25 @@ The browser opens an honest unavailable-data state, because a web page cannot re
 - Selecting an app narrows the chart to that app group and reveals its permission list; **Show all apps** returns to the combined view. If a day is chosen, the selected app is highlighted among that day’s top apps.
 - The app list can be sorted (**Highest usage** or **Name** for traffic; **Most sensitive access** or **Name** for permissions), shows each app group’s share as a bar, and can be filtered with the search box (name or package ID) and cleared with the × button.
 - On **App permissions**, **Sensitive access** counts the app groups granted each runtime permission category, grouped as in Android’s permission manager (camera, microphone, location, contacts, nearby devices, and more). Choose a category to list only those app groups, and **Clear filter** to show all again. Search also matches permission names, IDs, and categories, such as “microphone” or “nearby”.
+- **Special access** (accessibility, usage access, display over other apps, notification access, device admin) is granted in Settings rather than in a prompt. App groups that have it are counted and filtered like the categories above, and **Review in Settings** opens the matching Android screen. Anything Android does not report is shown as unknown.
 - Each app’s permission list shows sensitive runtime permissions first and keeps routine ones, such as network access, under **Other permissions**.
 - **View daily values** exposes the same chart data as an accessible table, and **Coverage & reporting limitations** lists anything the OS could not report.
 - **Refresh** keeps the current numbers on screen until the new read finishes. Failed reads, including device data that fails validation, show an alert with a **Try again** action instead of stale, partial, or zeroed numbers. If the dashboard itself hits an unexpected error, **Reload dashboard** starts it fresh.
 - Keyboard users get a **Skip to dashboard** link, visible focus rings, and a polite live region that announces refreshes and the chosen day.
+
+### Plan & history
+
+Everything here is optional, off until you turn it on, stored only on the device, and removed by **Delete all local data**. In the demo nothing is stored.
+
+- **Data plan:** set a mobile allowance, reset day, and warning levels, and leave out zero-rated apps. Usage counts from local midnight on the reset day. On Android 10+, optional notifications warn once per level and cycle. Android runs the check about once an hour, later when idle or saving battery, so a warning can arrive after the limit is passed.
+- **What changed:** new apps and newly enabled sensitive or special access since your last review (needs history), and apps whose background traffic at least doubled, by 50 MB or more, over the last 7 days against the 7 before.
+- **History:** keeps daily totals for up to 400 days and compares billing cycles or months. It is recorded when you open the app, not in the background; opening it at least every 30 days avoids gaps. Missing days are shown as missing, not zero.
+- **Export:** CSV, JSON, or a printable summary, each with the accuracy caveats inside. Reports list your installed apps and go only where you share them.
+- **App blocking (Android):** block chosen apps on Wi-Fi, on mobile data, or only while roaming.
+  - It uses a local `VpnService`. Only blocked apps are routed into it, and their packets are discarded without being read.
+  - Android allows one VPN at a time. Turning blocking on disconnects any other VPN, and starting another VPN stops blocking.
+  - It fails open: if Android stops or refuses the VPN, all apps are online, the page says why, and a notification is shown if allowed.
+  - A blocked app can briefly connect while the phone changes networks or restarts. This is a data-saving tool, not a security firewall.
 
 ## What it can actually do
 
@@ -54,7 +69,9 @@ The browser opens an honest unavailable-data state, because a web page cannot re
 | Daily trends | Last 7 or 30 UTC days, including partial today; select an app, network, direction, and app state, plus a day for its top apps. | Clearly labeled fictional demo only. |
 | Permission inventory | Declared permission grant flags for visible apps, even without Usage access, with runtime permissions grouped into Android’s permission categories. | Cannot inspect other apps’ permission grants. |
 | Stop a permission | Opens the selected app’s Android Settings, where **you** revoke eligible permissions. | Opens this app’s Settings; guidance directs you to Privacy & Security for other apps. |
-| Device-wide packet capture or traffic blocking | Not implemented. No VPN, root, or interception. | Not implemented. No Network Extension entitlement. |
+| Special access | Accessibility, usage access, display over other apps, notification access, and device admin for visible apps. | Not available. |
+| Block an app’s network access | Optional and off by default, through a local VPN; see [Plan & history](#plan--history). | Not implemented. No Network Extension entitlement. |
+| Packet capture, domain logs, or live traffic | Not implemented. No root or interception. | Not implemented. No Network Extension entitlement. |
 
 **An ordinary third-party app cannot promise to track all traffic or revoke every permission on either platform.** This project does not bypass OS isolation, decrypt traffic, infer data sharing from byte counts, or silently populate real dashboards with sample data.
 
@@ -67,8 +84,8 @@ The browser opens an honest unavailable-data state, because a web page cannot re
 - Shared-UID packages form one app group to avoid double-counting. Their traffic cannot be separated; hidden siblings may contribute. Permissions are combined across the visible packages in the group.
 - Network statistics can lag, use coarse reporting buckets, vary by OS/OEM, and differ from carrier bills. Daily values are OS estimates, not exact packet timestamps. VPN, tethering, dual-SIM, and work-profile attribution depend on Android.
 - Inaccessible networks are labeled **Unavailable**, not measured zero. A failed refresh clears old data and offers retry. Device data with inconsistent counters, such as sent or background bytes exceeding the total, is rejected as a whole rather than partly shown.
-- Permission flags do not capture all App Ops, special access, one-time grants, or background restrictions. Some normal/system permissions cannot be revoked; system Settings remains authoritative.
-- **Sensitive access** covers granted runtime permissions only. Special access (such as accessibility, usage access, display over other apps, or notification access) is not counted, so an app with no sensitive grant can still hold powerful access. Permissions an OEM or app defines itself are listed under **Other permissions**.
+- Permission flags do not capture all App Ops, one-time grants, or background restrictions. Some normal/system permissions cannot be revoked; system Settings remains authoritative.
+- **Sensitive access** covers granted runtime permissions and the five kinds of special access listed above. Other special access, such as exact alarms or installing unknown apps, is not checked. Permissions an OEM or app defines itself are listed under **Other permissions**.
 - iOS Settings → **Cellular** shows system-maintained cellular usage. Settings → **Privacy & Security** manages categories of permissions. iOS does not offer this app public APIs for an all-app Wi-Fi history or permission inventory.
 
 ## Web
@@ -140,13 +157,13 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-Unit tests cover formatting, UTC windows, aggregation, received/sent and foreground/background splits, filtering and sorting, daily insights, permission categories, device data validation, and deterministic demo data. Android JUnit tests cover per-direction and background byte accounting, the bridge’s day fields, omitted empty days, and overflow checks. Playwright exercises desktop/mobile layouts, demo navigation, per-app trends, the direction and app state filters, day drill-down by pointer and keyboard, sensitive-access filters, permission search, unavailable states, refresh/busy/failed/malformed reads, a 300-app inventory, crash recovery, and mocked Android/iOS bridge contracts. **Mocked browser tests are not native-device tests.**
+Unit tests cover formatting, UTC windows, aggregation, received/sent and foreground/background splits, filtering and sorting, daily insights, permission categories, plan and history rules, report contents, device data validation, and deterministic demo data. Android JUnit tests cover per-direction and background byte accounting, the bridge’s day fields, omitted empty days, overflow checks, billing-cycle dates, alert levels, and blocking rules. Playwright exercises desktop/mobile layouts, demo navigation, per-app trends, the direction and app state filters, day drill-down by pointer and keyboard, sensitive-access filters, permission search, unavailable states, refresh/busy/failed/malformed reads, a 300-app inventory, crash recovery, plan, history, export and blocking controls, and mocked Android/iOS bridge contracts. **Mocked browser tests are not native-device tests.**
 
 `android/app/src/androidTest` holds an instrumented check of the real snapshot contract. It needs a device or emulator (`./gradlew connectedDebugAndroidTest`), so CI does not run it.
 
 GitHub Actions runs these checks, Android build/unit tests/lint, and an unsigned iOS simulator build. The `playwright-report-and-screenshots` artifact contains HTML results and screenshot attachments for both viewports; `android-debug-apk` contains the installable debug build.
 
-Before releasing, test on physical Android devices (usage granted/denied/revoked, Wi-Fi/mobile activity, multiple SIMs, shared UIDs, refresh after permission changes) and iOS (Settings navigation, background/foreground, safe-area layout). The app has not been certified for store distribution; store disclosures, branding/signing, and device validation remain release responsibilities.
+Before releasing, test on physical Android devices (usage granted/denied/revoked, Wi-Fi/mobile activity, multiple SIMs, shared UIDs, work profile, refresh after permission changes, plan notifications, special access, sharing and printing, and blocking across network changes, roaming, restarts, and another VPN) and iOS (Settings navigation, background/foreground, safe-area layout). **Plan alerts, special access, and blocking have not yet been tested on a physical device.** The app has not been certified for store distribution; store disclosures, branding/signing, and device validation remain release responsibilities.
 
 ## Publish packages and release
 
@@ -168,7 +185,7 @@ Android packages are **unsigned**: sign them with your own keystore before distr
 ## Project layout
 
 - `src/`: dashboard, native bridge contracts, and pure data helpers.
-- `android/app/src/main/java/ke/charles/xbigbrother/`: native traffic and permission inventory.
+- `android/app/src/main/java/ke/charles/xbigbrother/`: native traffic, permission and special-access inventory, plan alerts, and blocking.
 - `ios/App/App/`: native iOS app and safe Settings bridge.
 - `tests/`: unit and Playwright browser tests.
 - `.github/workflows/ci.yml`: repeatable validation and screenshot artifacts.
@@ -178,7 +195,7 @@ Android packages are **unsigned**: sign them with your own keystore before distr
 
 ## Privacy and security
 
-Measurements and app/permission inventory are read on demand and retained only in process memory. No database, export, remote collection, packet contents, URLs, SIM identifiers, or browsing history is collected. Closing the app clears the dashboard; Android’s own counters remain managed by the OS. Refresh and returning from Settings re-read state.
+Measurements and app/permission inventory are read on demand and kept only in process memory unless you save a plan, turn on history or alerts, add blocking rules, or export a report. Those stay in the app’s private storage, are excluded from backups, and can be deleted on **Plan & history**. The latest shared report stays in the private cache until the next one or until you delete local data; copies you shared are outside the app’s control. No remote collection, packet contents, URLs, SIM identifiers, or browsing history is collected. Closing the app clears the dashboard; Android’s own counters remain managed by the OS. Refresh and returning from Settings re-read state.
 
 Release web content is bundled locally and restricted with a Content Security Policy. No remote WebView navigation allowlist is configured. Android backups are disabled and cleartext traffic is disallowed. Development Fast Refresh relaxes the page CSP only in Vite’s development server; do not distribute that server as an app.
 

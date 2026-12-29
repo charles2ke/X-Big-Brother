@@ -145,11 +145,17 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
   useEffect(() => {
     if (!native) return
     let cancelled = false
-    TrafficMonitor.getBlocking().then(value => { const state = parseBlocking(value); if (!cancelled) setBlocking(state) })
-      .catch(() => { if (!cancelled) setBlocking(null) })
-    TrafficMonitor.getAlertStatus().then(value => { if (!cancelled) setNotifications(value.notifications) })
-      .catch(() => { if (!cancelled) setNotifications(false) })
-    return () => { cancelled = true }
+    const readStatus = () => {
+      if (document.hidden) return
+      TrafficMonitor.getBlocking().then(value => { const state = parseBlocking(value); if (!cancelled) setBlocking(state) })
+        .catch(() => { if (!cancelled) setBlocking(null) })
+      TrafficMonitor.getAlertStatus().then(value => { if (!cancelled) setNotifications(value.notifications) })
+        .catch(() => { if (!cancelled) setNotifications(false) })
+    }
+    readStatus()
+    // Another VPN or Android Settings can change both while the app is in the background.
+    document.addEventListener('visibilitychange', readStatus)
+    return () => { cancelled = true; document.removeEventListener('visibilitychange', readStatus) }
   }, [native, generatedAt])
 
   // The print view must be on the page before Android or the browser lays it out.
@@ -229,9 +235,10 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
     if (demo) { setBlocking({ ...next, enabled: false }); return }
     setBlockingBusy(true)
     try {
-      const state = parseBlocking(await TrafficMonitor.setBlocking({ enabled: next.enabled, rules: next.rules }))
+      const enabled = next.enabled && Object.keys(next.rules).length > 0
+      const state = parseBlocking(await TrafficMonitor.setBlocking({ enabled, rules: next.rules }))
       setBlocking(state)
-      if (next.enabled && !state.enabled) say('Blocking did not start. No app is blocked.', true)
+      if (enabled && !state.enabled) say('Blocking did not start. No app is blocked.', true)
     } catch {
       // Ask again, so the page never claims a state Android did not confirm.
       try { setBlocking(parseBlocking(await TrafficMonitor.getBlocking())) } catch { setBlocking(null) }
