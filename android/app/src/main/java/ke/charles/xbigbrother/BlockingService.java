@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
@@ -15,9 +16,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import androidx.core.app.ServiceCompat;
+import androidx.core.content.ContextCompat;
 import java.io.IOException;
 import java.util.Collections;
-import java.util.Set;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Blocks chosen apps by routing only them into a local VPN interface that is never read, so their
@@ -28,6 +31,7 @@ import java.util.Set;
  */
 public class BlockingService extends VpnService {
     private static final long START_TIMEOUT_MILLIS = 5_000L;
+    private static final long NETWORK_WAIT_MILLIS = 1_000L;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     /** Set only while the service runs, and cleared before it is destroyed. */
     @SuppressLint("StaticFieldLeak")
@@ -35,9 +39,13 @@ public class BlockingService extends VpnService {
     private static Runnable settled;
 
     private ParcelFileDescriptor tunnel;
-    private Set<String> blocked = Collections.emptySet();
+    /** Packages in the tunnel with the UIDs it was built for; Android does not update them later. */
+    private Map<String, Integer> routed = Collections.emptyMap();
+    /** Last default network Android reported, or null before the first report. */
+    private NetworkCapabilities network;
     private String status;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private BroadcastReceiver installReceiver;
 
     /**
      * Applies the stored state, then runs the callback on the main thread. Call it while the app is
@@ -51,7 +59,7 @@ public class BlockingService extends VpnService {
             BlockingStore store = new BlockingStore(context);
             if (running != null) {
                 running.apply();
-                settle();
+                settleWhenReady();
                 return;
             }
             if (!store.enabled()) {
@@ -84,10 +92,24 @@ public class BlockingService extends VpnService {
         }
     }
 
+    /** Waits for the first network report, so a refused VPN is not reported as on. Offline there is none. */
+    private static void settleWhenReady() {
+        if (running == null || running.network != null) {
+            settle();
+            return;
+        }
+        Runnable current = settled;
+        MAIN.postDelayed(() -> {
+            if (settled == current) {
+                settle();
+            }
+        }, NETWORK_WAIT_MILLIS);
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         apply();
-        settle();
+        settleWhenReady();
         return new BlockingStore(this).enabled() ? START_STICKY : START_NOT_STICKY;
     }
 
@@ -96,11 +118,11 @@ public class BlockingService extends VpnService {
         if (new BlockingStore(this).enabled()) {
             try {
                 if (status == null) {
-                    foreground("Starting");
+                    foreground("Waiting for a network.");
                 }
                 watchNetwork();
-                ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
-                update(connectivity.getNetworkCapabilities(connectivity.getActiveNetwork()));
+                watchInstalls();
+                update();
             } catch (RuntimeException error) {
                 fail(BlockingStore.FAILED);
             }
@@ -125,10 +147,12 @@ public class BlockingService extends VpnService {
         // This app is never inside its own VPN, so its default network is the real one.
         ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
             @Override
-            public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+            public void onCapabilitiesChanged(Network reported, NetworkCapabilities capabilities) {
                 MAIN.post(() -> {
                     if (networkCallback == this) {
-                        update(capabilities);
+                        network = capabilities;
+                        update();
+                        settle();
                     }
                 });
             }
@@ -138,29 +162,60 @@ public class BlockingService extends VpnService {
         networkCallback = callback;
     }
 
-    private void update(NetworkCapabilities network) {
+    /** A reinstalled app has a new UID, which the current tunnel does not cover. */
+    private void watchInstalls() {
+        if (installReceiver != null) {
+            return;
+        }
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (installReceiver == this) {
+                    update();
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
+        filter.addDataScheme("package");
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+        installReceiver = receiver;
+    }
+
+    private void update() {
         BlockingStore store = new BlockingStore(this);
         if (!store.enabled()) {
             shutDown();
             return;
         }
+        // Do not ask for the active network instead: Android can hide it from apps without INTERNET.
+        if (network == null) {
+            return;
+        }
         try {
-            boolean mobile = network != null && network.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
-            Set<String> next = BlockRules.blocked(store.rules(),
-                network != null && network.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
-                mobile, mobile && isRoaming(network));
-            if (!next.equals(blocked) || (tunnel == null && !next.isEmpty())) {
-                if (!connect(next)) {
-                    fail(BlockingStore.REVOKED);
-                    return;
-                }
-                blocked = next;
+            boolean mobile = network.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+            Map<String, Integer> next = installed(BlockRules.blocked(store.rules(),
+                network.hasTransport(NetworkCapabilities.TRANSPORT_WIFI), mobile, mobile && isRoaming(network)));
+            if (!next.equals(routed) && !connect(next)) {
+                fail(BlockingStore.REVOKED);
+                return;
             }
             foreground(tunnel == null ? "No chosen app is blocked on the current network."
                 : "Chosen apps are offline on the current network. Tap to change.");
         } catch (RuntimeException error) {
             fail(BlockingStore.FAILED);
         }
+    }
+
+    private Map<String, Integer> installed(Iterable<String> packages) {
+        Map<String, Integer> uids = new TreeMap<>();
+        for (String name : packages) {
+            try {
+                uids.put(name, getPackageManager().getPackageUid(name, 0));
+            } catch (PackageManager.NameNotFoundException ignored) {
+                // The app was removed. Its rule applies again if it is reinstalled.
+            }
+        }
+        return uids;
     }
 
     @SuppressWarnings("deprecation")
@@ -173,7 +228,12 @@ public class BlockingService extends VpnService {
     }
 
     /** Replaces the tunnel. Returns false when this app no longer holds Android's VPN slot. */
-    private boolean connect(Set<String> packages) {
+    private boolean connect(Map<String, Integer> packages) {
+        if (packages.isEmpty()) {
+            // A VPN without an app list would capture every app, so never establish one.
+            closeTunnel();
+            return true;
+        }
         Builder builder = new Builder()
             .setSession("X Big Brother app blocking")
             .setConfigureIntent(Notices.openApp(this))
@@ -183,17 +243,16 @@ public class BlockingService extends VpnService {
             .addRoute("::", 0)
             // DNS queries of blocked apps must enter the tunnel too; nothing answers here.
             .addDnsServer("10.111.222.2");
-        int added = 0;
-        for (String name : packages) {
+        Map<String, Integer> added = new TreeMap<>();
+        for (Map.Entry<String, Integer> app : packages.entrySet()) {
             try {
-                builder.addAllowedApplication(name);
-                added++;
+                builder.addAllowedApplication(app.getKey());
+                added.put(app.getKey(), app.getValue());
             } catch (PackageManager.NameNotFoundException ignored) {
-                // The app was removed. Its rule applies again if it is reinstalled.
+                // Removed just now.
             }
         }
-        if (added == 0) {
-            // A VPN without an app list would capture every app, so never establish one.
+        if (added.isEmpty()) {
             closeTunnel();
             return true;
         }
@@ -203,6 +262,7 @@ public class BlockingService extends VpnService {
         }
         ParcelFileDescriptor previous = tunnel;
         tunnel = next;
+        routed = added;
         close(previous);
         return true;
     }
@@ -236,6 +296,11 @@ public class BlockingService extends VpnService {
             getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
             networkCallback = null;
         }
+        if (installReceiver != null) {
+            unregisterReceiver(installReceiver);
+            installReceiver = null;
+        }
+        network = null;
         closeTunnel();
         status = null;
         if (running == this) {
@@ -246,7 +311,7 @@ public class BlockingService extends VpnService {
     private void closeTunnel() {
         close(tunnel);
         tunnel = null;
-        blocked = Collections.emptySet();
+        routed = Collections.emptyMap();
     }
 
     private static void close(ParcelFileDescriptor descriptor) {
