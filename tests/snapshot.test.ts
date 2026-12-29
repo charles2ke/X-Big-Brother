@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { parseSnapshot, SnapshotError } from '../src/snapshot.ts'
+import { parseSnapshot, parseUsage, SnapshotError } from '../src/snapshot.ts'
 import { demoSnapshot } from '../src/traffic.ts'
 
 const now = new Date('2026-01-02T03:04:05Z')
@@ -76,4 +76,25 @@ test('malformed snapshots fail with a SnapshotError that names the problem', () 
     assert.throws(() => parseSnapshot(corrupt(payload())), error => error instanceof SnapshotError && pattern.test(error.message),
       `expected ${pattern}`)
   }
+})
+
+test('unreported special access is unknown, and unknown kinds are rejected', () => {
+  const legacy = payload()
+  delete legacy.unavailableSpecialAccess
+  for (const app of legacy.apps) delete app.specialAccess
+  const parsed = parseSnapshot(legacy)
+  assert.equal(parsed.unavailableSpecialAccess.length, 5)
+  assert.ok(parsed.apps.every(app => app.specialAccess.length === 0))
+  const unknown = payload()
+  unknown.apps[0].specialAccess = ['root']
+  assert.throws(() => parseSnapshot(unknown), /apps\[0\]\.specialAccess\[0\] must be a known special access/)
+})
+
+test('period reads are validated like snapshots', () => {
+  const app = { id: 'uid:1', wifi: 10, mobile: 5, wifiSent: 1, mobileSent: 1, wifiBackground: 2, mobileBackground: 2, wifiBackgroundSent: 0, mobileBackgroundSent: 0 }
+  const usage = { accessGranted: true, unavailableNetworks: ['wifi'], apps: [app] }
+  assert.deepEqual(parseUsage(usage), usage)
+  assert.throws(() => parseUsage({ ...usage, apps: [app, app] }), SnapshotError)
+  assert.throws(() => parseUsage({ ...usage, apps: [{ ...app, mobileSent: 6 }] }), SnapshotError)
+  assert.throws(() => parseUsage(undefined), SnapshotError)
 })

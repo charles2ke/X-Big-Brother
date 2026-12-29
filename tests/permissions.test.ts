@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { allowedCategories, categorySummary, groupPermissions, matchesPermission, permissionCategory } from '../src/permissions.ts'
+import { allowedCategories, allowedSpecialAccess, categorySummary, groupPermissions, matchesPermission, permissionCategory, specialAccessSummary } from '../src/permissions.ts'
+import { filterApps } from '../src/traffic.ts'
 import type { AppUsage, Permission } from '../src/traffic.ts'
 
 const permission = (name: string, granted = true, label = name): Permission =>
   ({ id: name.includes('.') ? name : `android.permission.${name}`, label, granted })
 const app = (name: string, permissions: Permission[]): AppUsage =>
-  ({ id: name, name, packages: [`example.${name}`], days: [], permissions })
+  ({ id: name, name, packages: [`example.${name}`], days: [], permissions, specialAccess: [] })
 
 test('runtime permissions map to Android permission groups; everything else is uncategorized', () => {
   assert.equal(permissionCategory('android.permission.ACCESS_BACKGROUND_LOCATION')?.label, 'Location')
@@ -53,4 +54,15 @@ test('permission search matches labels, IDs, and category names of requested per
   assert.ok(matchesPermission(headphones, 'nearby'))
   assert.ok(!matchesPermission(headphones, 'camera'))
   assert.ok(!matchesPermission(app('empty', []), ''))
+})
+
+test('special access is counted as sensitive and can be searched and filtered', () => {
+  const plain = app('Plain', [])
+  const powerful: AppUsage = { ...app('Powerful', []), specialAccess: ['device-admin', 'accessibility'] }
+  assert.deepEqual(allowedSpecialAccess(powerful).map(entry => entry.id), ['accessibility', 'device-admin'])
+  assert.deepEqual(specialAccessSummary([plain, powerful]).map(entry => [entry.category.id, entry.apps]), [['accessibility', 1], ['device-admin', 1]])
+  assert.equal(matchesPermission(powerful, 'device adm'), true)
+  assert.equal(matchesPermission(plain, 'device adm'), false)
+  assert.deepEqual(filterApps([plain, powerful], '', 'all', { sort: 'sensitive' }).map(entry => entry.name), ['Powerful', 'Plain'])
+  assert.deepEqual(filterApps([plain, powerful], '', 'all', { category: 'device-admin' }).map(entry => entry.name), ['Powerful'])
 })

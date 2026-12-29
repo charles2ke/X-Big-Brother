@@ -1,14 +1,19 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { DeviceSettings, platform, TrafficMonitor } from './native'
-import { allowedCategories, categorySummary, groupPermissions, permissionCategory } from './permissions'
-import type { CategoryId } from './permissions'
+import { hasGaps, recordSnapshot } from './history'
+import { allowedCategories, allowedSpecialAccess, categorySummary, groupPermissions, permissionCategory, specialAccess, specialAccessSummary } from './permissions'
+import type { CategoryCount, CategoryId, SpecialAccessId } from './permissions'
+import { PlanPage } from './PlanPage'
+import type { StoredHistory } from './PlanPage'
 import { parseSnapshot, SnapshotError } from './snapshot'
+import { loadHistory, saveHistory } from './storage'
 import { aggregate, bytesFor, bytesLabel, dailyAverage, dayBreakdown, dayKeys, dayTotal, demoSnapshot, filterApps, peakDay, total } from './traffic'
 import type { Activity, AppUsage, DayUsage, Direction, Network, Period, Permission, Snapshot, SortOrder } from './traffic'
 import './App.css'
 
-type Page = 'traffic' | 'permissions'
+type ListPage = 'traffic' | 'permissions'
+type Page = ListPage | 'plan'
 /** Whether traffic can be shown: no usage access, the chosen network unavailable, or measured. */
 type Measured = 'none' | 'unavailable' | 'measured'
 
@@ -23,9 +28,14 @@ const shortDate = (date: string) => utcDate(date, { month: 'short', day: 'numeri
 const longDate = (date: string) => utcDate(date, { weekday: 'short', month: 'short', day: 'numeric' })
 const directions: [Direction, string][] = [['both', 'Received + sent'], ['received', 'Received'], ['sent', 'Sent']]
 const activities: [Activity, string][] = [['all', 'All app states'], ['foreground', 'Foreground'], ['background', 'Background']]
-const sortOptions: Record<Page, [SortOrder, string][]> = {
+const sortOptions: Record<ListPage, [SortOrder, string][]> = {
   traffic: [['usage', 'Highest usage'], ['name', 'Name (A–Z)']],
   permissions: [['sensitive', 'Most sensitive access'], ['name', 'Name (A–Z)']],
+}
+const pages: Record<Page, { nav: string; icon: string; section: string; title: string; subtitle: string }> = {
+  traffic: { nav: 'Traffic overview', icon: '▥', section: 'OVERVIEW', title: 'Know where your data goes.', subtitle: 'Understand your network activity, one app at a time.' },
+  permissions: { nav: 'App permissions', icon: '◎', section: 'PERMISSIONS', title: 'Permissions, in plain sight.', subtitle: 'Review what apps can access. You decide what stays on.' },
+  plan: { nav: 'Plan & history', icon: '◷', section: 'PLAN & HISTORY', title: 'Stay ahead of your data plan.', subtitle: 'Track your allowance, keep records, and see what changed.' },
 }
 
 // Busy and malformed reads are not access problems, so they offer a retry without the usage access prompt.
@@ -60,9 +70,19 @@ function permissionRow(permission: Permission) {
   </div>
 }
 
-function PermissionList({ app, demo, onOpenSettings }: { app: AppUsage; demo: boolean; onOpenSettings: (packageName: string) => void }) {
+interface SettingsActions {
+  onOpenSettings: (packageName: string) => void
+  onOpenSpecial: (access: SpecialAccessId) => void
+}
+
+function PermissionList({ app, demo, onOpenSettings, onOpenSpecial }: { app: AppUsage; demo: boolean } & SettingsActions) {
   const { sensitive, other } = groupPermissions(app.permissions)
   return <div className="permission-list">
+    {allowedSpecialAccess(app).map(entry => <div className="permission" key={entry.id}>
+      <div><strong>{entry.label}</strong><small>{entry.detail}</small>
+        <button className="text-button review" disabled={demo} onClick={() => onOpenSpecial(entry.id)}>Review in Settings <span aria-hidden="true">↗</span></button></div>
+      <span className="badges"><span className="badge category">Special access</span><span className="badge granted">Enabled</span></span>
+    </div>)}
     {app.permissions.length === 0 ? <p className="muted">No requested permissions reported.</p>
       : sensitive.length === 0 && <p className="muted">No sensitive runtime permissions requested.</p>}
     {sensitive.map(permissionRow)}
@@ -76,7 +96,7 @@ function PermissionList({ app, demo, onOpenSettings }: { app: AppUsage; demo: bo
   </div>
 }
 
-interface AppRowProps {
+interface AppRowProps extends SettingsActions {
   app: AppUsage
   avatar: number
   expanded: boolean
@@ -89,23 +109,24 @@ interface AppRowProps {
   /** Usage of the busiest listed app, the full width of a share bar. */
   topUsage: number
   /** The sensitive-access category the permission list is filtered by. */
-  highlight: CategoryId | null
+  highlight: CategoryId | SpecialAccessId | null
+  /** Android did not report some special access, so an empty list does not mean the app is clean. */
+  accessUnknown: boolean
   demo: boolean
-  onOpenSettings: (packageName: string) => void
 }
 
 // Rows take only primitive or stable props, so a filter, day or row change re-renders just the rows it affects.
 const AppRow = memo(function AppRow({ app, avatar, expanded, onToggle, onTraffic, network, direction, activity, measured,
-  topUsage, highlight, demo, onOpenSettings }: AppRowProps) {
+  topUsage, highlight, accessUnknown, demo, onOpenSettings, onOpenSpecial }: AppRowProps) {
   const grants = app.permissions.filter(permission => permission.granted).length
   const usage = onTraffic && measured === 'measured' ? total(app.days, network, direction, activity) : 0
-  const allowed = onTraffic ? [] : allowedCategories(app)
+  const allowed = onTraffic ? [] : [...allowedCategories(app), ...allowedSpecialAccess(app)]
   return <article className={`app-item ${expanded ? 'selected' : ''}`}>
     <button className="app-row" aria-expanded={expanded} onClick={() => onToggle(app.id)}>
       <span className={`app-avatar avatar-${avatar % 6}`} aria-hidden="true">{app.name.slice(0, 1)}</span>
       <span className="app-name"><strong>{app.name}</strong><small>{app.packages.join(' · ')}</small>
         {onTraffic ? measured === 'measured' && <span className="app-share" aria-hidden="true"><i style={{ width: `${usage / topUsage * 100}%` }} /></span>
-          : <span className="chips">{allowed.length === 0 ? <span className="chip quiet">No sensitive access</span>
+          : <span className="chips">{allowed.length === 0 ? <span className="chip quiet">{accessUnknown ? 'No sensitive permissions · special access not fully reported' : 'No sensitive access'}</span>
             : allowed.map(entry => <span className={entry.id === highlight ? 'chip active' : 'chip'} key={entry.id}>{entry.label}</span>)}</span>}
       </span>
       {onTraffic ? <span className="app-value"><strong>{measured === 'none' ? '—' : measured === 'unavailable' ? 'Unavailable' : bytesLabel(usage)}</strong>
@@ -114,7 +135,7 @@ const AppRow = memo(function AppRow({ app, avatar, expanded, onToggle, onTraffic
         : <span className="app-value"><strong>{plural(grants, 'grant')}</strong><small>of {app.permissions.length} requested</small></span>}
       <span className="chevron" aria-hidden="true">{expanded ? '−' : '+'}</span>
     </button>
-    {expanded && <div className="app-detail">{app.packages.length > 1 && <p className="muted">Shared UID: traffic is combined; permission grants are grouped by permission name.</p>}{onTraffic && <p className="muted">This app’s daily trend is shown in the chart above.</p>}<PermissionList app={app} demo={demo} onOpenSettings={onOpenSettings} /></div>}
+    {expanded && <div className="app-detail">{app.packages.length > 1 && <p className="muted">Shared UID: traffic is combined; permission grants are grouped by permission name.</p>}{onTraffic && <p className="muted">This app’s daily trend is shown in the chart above.</p>}<PermissionList app={app} demo={demo} onOpenSettings={onOpenSettings} onOpenSpecial={onOpenSpecial} /></div>}
   </article>
 })
 
@@ -124,8 +145,8 @@ function App() {
   const [network, setNetwork] = useState<Network>('all')
   const [direction, setDirection] = useState<Direction>('both')
   const [chosenActivity, setActivity] = useState<Activity>('all')
-  const [sorts, setSorts] = useState<Record<Page, SortOrder>>({ traffic: 'usage', permissions: 'sensitive' })
-  const [category, setCategory] = useState<CategoryId | null>(null)
+  const [sorts, setSorts] = useState<Record<ListPage, SortOrder>>({ traffic: 'usage', permissions: 'sensitive' })
+  const [category, setCategory] = useState<CategoryId | SpecialAccessId | null>(null)
   const [demo, setDemo] = useState(false)
   // The latest read and its source. Refreshing the same source keeps it visible until the new read lands.
   const [loaded, setLoaded] = useState<{ snapshot: Snapshot | null; demo: boolean; period: Period } | null>(null)
@@ -137,6 +158,13 @@ function App() {
   // Kept here because the chart panel remounts while a new time range loads.
   const [tableOpen, setTableOpen] = useState(false)
   const [error, setError] = useState<{ message: string; retry: () => void; accessHint?: boolean } | null>(null)
+  // Opt-in history. The ref lets a finishing read record into the latest version.
+  const [stored, setStored] = useState<StoredHistory>(() => ({ ...loadHistory(), failed: false }))
+  const storedRef = useRef(stored)
+  const updateStored = useCallback((next: StoredHistory) => {
+    storedRef.current = next
+    setStored(next)
+  }, [])
   const request = useRef(0)
   const loading = useRef(false)
   const refreshButton = useRef<HTMLButtonElement>(null)
@@ -150,8 +178,22 @@ function App() {
     loading.current = true
     setBusy(true)
     try {
-      const data = demo ? demoSnapshot(period) : platform === 'android'
-        ? parseSnapshot(await TrafficMonitor.getSnapshot({ days: period })) : null
+      let data = demo ? demoSnapshot(period) : null
+      if (!demo && platform === 'android') {
+        // History needs the whole range Android was not yet asked for; the dashboard then shows the chosen part.
+        const before = storedRef.current.history
+        const days = before && hasGaps(before) ? 30 : period
+        data = parseSnapshot(await TrafficMonitor.getSnapshot({ days }))
+        const history = storedRef.current.history
+        if (current === request.current && history) {
+          const next = recordSnapshot(history, data, days)
+          updateStored({ history: next, damaged: false, failed: !saveHistory(next) })
+        }
+        if (days !== period) {
+          const shown = new Set(dayKeys(period, new Date(data.generatedAt)))
+          data = { ...data, apps: data.apps.map(app => ({ ...app, days: app.days.filter(day => shown.has(day.date)) })) }
+        }
+      }
       if (current === request.current) setLoaded({ snapshot: data, demo, period })
     } catch (failure) {
       if (current === request.current) {
@@ -164,7 +206,7 @@ function App() {
         setBusy(false)
       }
     }
-  }, [demo, period])
+  }, [demo, period, updateStored])
 
   useEffect(() => {
     let cancelled = false
@@ -184,6 +226,8 @@ function App() {
   }, [])
   const openAppSettings = useCallback((packageName: string) =>
     void runSettings(() => TrafficMonitor.openAppSettings({ packageName })), [runSettings])
+  const openSpecialAccess = useCallback((access: SpecialAccessId) =>
+    void runSettings(() => TrafficMonitor.openSpecialAccessSettings({ access })), [runSettings])
   const toggleApp = useCallback((id: string) => setSelected(current => current === id ? null : id), [])
   // Busy controls use aria-disabled rather than disabled, so they keep keyboard focus while Android reads.
   const reread = () => { if (!loading.current) void refresh() }
@@ -200,6 +244,7 @@ function App() {
   const snapshot = settled ? loaded.snapshot : null
   const reading = busy || (!settled && !error && (demo || platform === 'android'))
   const onTraffic = page === 'traffic'
+  const listPage: ListPage = page === 'permissions' ? 'permissions' : 'traffic'
   const apps = snapshot?.apps ?? noApps
   const generatedAt = snapshot?.generatedAt
   const dates = useMemo(() => dayKeys(period, generatedAt ? new Date(generatedAt) : new Date()), [period, generatedAt])
@@ -221,9 +266,12 @@ function App() {
   const dayBytes = useMemo(() => chartDays.map(day => dayTotal(day, network, direction, activity)), [chartDays, network, direction, activity])
   const max = Math.max(1, ...dayBytes)
   const summary = useMemo(() => categorySummary(apps), [apps])
-  const activeCategory = onTraffic ? null : summary.find(entry => entry.category.id === category)?.category ?? null
-  const activeCategoryId = activeCategory?.id ?? null
-  const sort = sorts[page]
+  const special = useMemo(() => specialAccessSummary(apps), [apps])
+  const unknownSpecial = specialAccess.filter(entry => snapshot?.unavailableSpecialAccess.includes(entry.id))
+  const activeCategory = onTraffic ? null : (summary.find(entry => entry.category.id === category)
+    ?? special.find(entry => entry.category.id === category))?.category ?? null
+  const activeCategoryId = activeCategory ? category : null
+  const sort = sorts[listPage]
   // Typing stays responsive on large inventories; the list catches up in a lower-priority render.
   const deferredSearch = useDeferredValue(search)
   const filtered = useMemo(() => onTraffic ? filterApps(apps, deferredSearch, network, { direction, activity, sort })
@@ -234,7 +282,7 @@ function App() {
   [onTraffic, filtered, network, direction, activity])
   // Color avatars by snapshot order so an app keeps its color across pages, sorts, and filters.
   const avatars = useMemo(() => new Map(apps.map((app, index) => [app.id, index])), [apps])
-  const sensitiveApps = useMemo(() => apps.filter(app => allowedCategories(app).length > 0).length, [apps])
+  const sensitiveApps = useMemo(() => apps.filter(app => app.specialAccess.length > 0 || allowedCategories(app).length > 0).length, [apps])
   const peak = peakDay(chartDays, network, direction, activity)
   const shown = total(chartDays, network, direction, activity)
   const everything = total(chartDays, network)
@@ -243,6 +291,12 @@ function App() {
   const breakdown = useMemo(() => activeDay ? dayBreakdown(apps, activeDay, network, direction, activity) : [],
     [apps, activeDay, network, direction, activity])
   const breakdownTotal = breakdown.reduce((sum, entry) => sum + entry.bytes, 0)
+
+  const accessTile = ({ category: entry, apps: count }: CategoryCount<{ id: CategoryId | SpecialAccessId; label: string }>) =>
+    <button key={entry.id} className="access-tile" aria-pressed={activeCategoryId === entry.id}
+      onClick={() => setCategory(activeCategoryId === entry.id ? null : entry.id)}>
+      <strong>{entry.label}</strong><small>{count} of {plural(apps.length, 'app group')}</small>
+    </button>
 
   const moveChartFocus = (event: KeyboardEvent<HTMLDivElement>) => {
     const columns = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('.chart-column'))
@@ -270,18 +324,18 @@ function App() {
         <a className="brand" href="#main"><span className="brand-icon" aria-hidden="true">X</span><span>BIG BROTHER<small>YOUR DATA. YOUR CONTROL.</small></span></a>
         <div className="nav-label">WORKSPACE</div>
         <nav aria-label="Dashboard">
-          <button className={page === 'traffic' ? 'nav active' : 'nav'} aria-current={page === 'traffic' ? 'page' : undefined} onClick={() => choosePage('traffic')}><span aria-hidden="true">▥</span> Traffic overview</button>
-          <button className={page === 'permissions' ? 'nav active' : 'nav'} aria-current={page === 'permissions' ? 'page' : undefined} onClick={() => choosePage('permissions')}><span aria-hidden="true">◎</span> App permissions</button>
+          {(Object.keys(pages) as Page[]).map(entry => <button key={entry} className={page === entry ? 'nav active' : 'nav'}
+            aria-current={page === entry ? 'page' : undefined} onClick={() => choosePage(entry)}><span aria-hidden="true">{pages[entry].icon}</span> {pages[entry].nav}</button>)}
         </nav>
         <div className="privacy-card"><span className="privacy-dot" /> PRIVATE BY DESIGN<p>No accounts. No cloud.<br />Your traffic stays your business.</p><small>On-device statistics only</small></div>
         <div className="sidebar-footer">X BIG BROTHER <span>v0.1</span></div>
       </aside>
 
       <main id="main" tabIndex={-1}>
-        <header className="topbar"><span>DEVICE INSIGHTS <span className="slash">/</span> {page === 'traffic' ? 'OVERVIEW' : 'PERMISSIONS'}</span><span className="status"><i /> {demo ? 'DEMO MODE' : platform === 'android' ? 'ON DEVICE' : platform === 'ios' ? 'iOS · LIMITED ACCESS' : 'BROWSER PREVIEW'}</span></header>
+        <header className="topbar"><span>DEVICE INSIGHTS <span className="slash">/</span> {pages[page].section}</span><span className="status"><i /> {demo ? 'DEMO MODE' : platform === 'android' ? 'ON DEVICE' : platform === 'ios' ? 'iOS · LIMITED ACCESS' : 'BROWSER PREVIEW'}</span></header>
         <div className="content" aria-busy={reading}>
-          <p className="visually-hidden" aria-live="polite">{reading ? 'Reading device data…' : snapshot ? `${demo ? 'Sample' : 'Device'} data updated. ${plural(filtered.length, 'app group')} listed.${activeDay ? ` Showing top apps for ${longDate(activeDay)}.` : ''}` : 'No device data available.'}</p>
-          <div className="heading-row"><div><p className="eyebrow">A LITTLE VISIBILITY. A LOT MORE CONTROL.</p><h1>{page === 'traffic' ? 'Know where your data goes.' : 'Permissions, in plain sight.'}</h1><p className="subtitle">{page === 'traffic' ? 'Understand your network activity, one app at a time.' : 'Review what apps can access. You decide what stays on.'}</p></div>
+          <p className="visually-hidden" aria-live="polite">{reading ? 'Reading device data…' : snapshot ? `${demo ? 'Sample' : 'Device'} data updated. ${page === 'plan' ? '' : `${plural(filtered.length, 'app group')} listed.`}${activeDay ? ` Showing top apps for ${longDate(activeDay)}.` : ''}` : 'No device data available.'}</p>
+          <div className="heading-row"><div><p className="eyebrow">A LITTLE VISIBILITY. A LOT MORE CONTROL.</p><h1>{pages[page].title}</h1><p className="subtitle">{pages[page].subtitle}</p></div>
             <button ref={refreshButton} className="secondary refresh" aria-disabled={reading} onClick={reread}>{reading ? 'Reading…' : '↻ Refresh'}</button></div>
 
           {demo ? <section className="notice demo-notice" aria-label="Demo mode"><div><strong>Sample data · not your device traffic</strong><p>Explore the dashboard with fictional apps. No monitoring is taking place.</p></div><button className="secondary" onClick={() => { setDemo(false); setSelected(null); setSelectedDay(null); setCategory(null) }}>Exit demo</button></section>
@@ -294,13 +348,15 @@ function App() {
           {!demo && snapshot && snapshot.warnings.length > 0 && <details className="coverage"><summary>Coverage & reporting limitations ({snapshot.warnings.length})</summary><ul>{snapshot.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul></details>}
           {!demo && unavailable.length > 0 && <div className="error" role="status">{unavailable.join(' and ')} statistics are unavailable on this device. Totals that include them are not shown.</div>}
 
+          {page === 'plan' ? <PlanPage key={demo ? 'demo' : 'device'} snapshot={snapshot} period={period} demo={demo} reading={reading} stored={stored} onStored={updateStored} />
+            : <>
           <div className="section-controls"><div className="section-label"><span className="live-dot" /> {demo ? 'SAMPLE SNAPSHOT' : 'DEVICE SNAPSHOT'}<span className="muted"> · {period} days, UTC</span></div><div className="segmented" role="group" aria-label="Time range">{([7, 30] as const).map(days => <button key={days} aria-disabled={reading} aria-pressed={period === days} className={period === days ? 'chosen' : ''} onClick={() => choosePeriod(days)}>Last {days} days</button>)}</div></div>
 
           <section className="stats" aria-label="Usage summary">
             <article className="stat"><div className="stat-label">WI-FI TRAFFIC <span className="stat-icon wifi">◉</span></div><strong>{usageLabel(allDays, 'wifi')}</strong><small><span className="legend-dot wifi-bg" /> {hasUsage && !isUnavailable('wifi') ? split(allDays, 'wifi') : 'Received + sent'}</small></article>
             <article className="stat"><div className="stat-label">MOBILE TRAFFIC <span className="stat-icon mobile">▥</span></div><strong>{usageLabel(allDays, 'mobile')}</strong><small><span className="legend-dot mobile-bg" /> {hasUsage && !isUnavailable('mobile') ? split(allDays, 'mobile') : 'Received + sent'}</small></article>
             <article className="stat"><div className="stat-label">VISIBLE APP GROUPS <span className="stat-icon">▦</span></div><strong>{snapshot ? apps.length : '—'}</strong><small>Shared Android UIDs counted once</small></article>
-            <article className="stat"><div className="stat-label">SENSITIVE ACCESS <span className="stat-icon">◎</span></div><strong>{snapshot ? sensitiveApps : '—'}</strong><small>App groups granted a runtime permission such as camera or location</small></article>
+            <article className="stat"><div className="stat-label">SENSITIVE ACCESS <span className="stat-icon">◎</span></div><strong>{snapshot ? sensitiveApps : '—'}</strong><small>App groups with a runtime permission such as camera, or special access</small></article>
           </section>
 
           {onTraffic && <section className="panel trend-panel">
@@ -346,12 +402,13 @@ function App() {
           </section>}
 
           {!onTraffic && snapshot && <section className="panel access-panel" aria-labelledby="access-title">
-            <div className="panel-heading"><div><h2 id="access-title">Sensitive access</h2><p>Runtime permissions Android asks you to approve, grouped as in Android’s permission manager. Choose one to list the app groups granted it. Special access, such as accessibility or usage access, is not included.</p></div></div>
+            <div className="panel-heading"><div><h2 id="access-title">Sensitive access</h2><p>Runtime permissions Android asks you to approve, grouped as in Android’s permission manager. Special access is granted in Settings instead and can be more powerful. Choose one to list the app groups that have it.</p></div></div>
             {summary.length === 0 ? <p className="empty-access">No visible app group is granted a sensitive runtime permission.</p>
-              : <div className="access-grid">{summary.map(({ category: entry, apps: count }) => <button key={entry.id} className="access-tile"
-                aria-pressed={activeCategory?.id === entry.id} onClick={() => setCategory(activeCategory?.id === entry.id ? null : entry.id)}>
-                <strong>{entry.label}</strong><small>{count} of {plural(apps.length, 'app group')}</small>
-              </button>)}</div>}
+              : <div className="access-grid">{summary.map(accessTile)}</div>}
+            <h3 className="access-subtitle">Special access</h3>
+            {special.length > 0 ? <div className="access-grid">{special.map(accessTile)}</div>
+              : <p className="empty-access">No visible app group is reported with special access.</p>}
+            {unknownSpecial.length > 0 && <p className="empty-access">Android did not report {unknownSpecial.map(entry => entry.label.toLowerCase()).join(', ')}. Treat it as unknown and check Settings.</p>}
           </section>}
 
           <section className="panel apps-panel">
@@ -363,16 +420,18 @@ function App() {
                   <div className="segmented" role="group" aria-label="Traffic direction">{directions.map(([flow, label]) => <button key={flow} aria-pressed={direction === flow} className={direction === flow ? 'chosen' : ''} onClick={() => setDirection(flow)}>{label}</button>)}</div>
                   {!splitHidden && <div className="segmented" role="group" aria-label="App state">{activities.map(([state, label]) => <button key={state} aria-pressed={activity === state} className={activity === state ? 'chosen' : ''} onClick={() => setActivity(state)}>{label}</button>)}</div>}
                 </>}
-                <label className="sort"><span aria-hidden="true">Sort</span><select aria-label="Sort apps" value={sort} onChange={event => setSorts({ ...sorts, [page]: event.target.value as SortOrder })}>{sortOptions[page].map(([order, label]) => <option key={order} value={order}>{label}</option>)}</select></label>
+                <label className="sort"><span aria-hidden="true">Sort</span><select aria-label="Sort apps" value={sort} onChange={event => setSorts({ ...sorts, [listPage]: event.target.value as SortOrder })}>{sortOptions[listPage].map(([order, label]) => <option key={order} value={order}>{label}</option>)}</select></label>
               </div>
-              <span className="list-meta"><small ref={listCount} tabIndex={-1}>{plural(filtered.length, 'app group')}{activeCategory ? ` with ${activeCategory.label} access` : ''}{onTraffic && networkUnavailable ? ' · network unavailable' : ''}</small>{activeCategory && <button className="text-button" onClick={clearCategory}>Clear filter</button>}</span>
+              <span className="list-meta"><small ref={listCount} tabIndex={-1}>{plural(filtered.length, 'app group')}{activeCategory ? ` with ${activeCategory.label}${/access$/i.test(activeCategory.label) ? '' : ' access'}` : ''}{onTraffic && networkUnavailable ? ' · network unavailable' : ''}</small>{activeCategory && <button className="text-button" onClick={clearCategory}>Clear filter</button>}</span>
             </div>
             {filtered.length === 0 ? <div className="empty-apps"><strong>{deferredSearch ? 'No matching apps' : 'No apps to show yet'}</strong><p>{deferredSearch ? onTraffic ? 'Try another name or package ID.' : `Try another app name, package ID, or permission${activeCategory ? ', or clear the filter' : ''}.` : reading ? 'Reading visible apps…' : 'Device data appears here when available. Demo data is always clearly labeled.'}</p></div> :
               <div className="app-list">{filtered.map(app => <AppRow key={app.id} app={app} avatar={avatars.get(app.id) ?? 0}
                 expanded={selected === app.id} onToggle={toggleApp} onTraffic={onTraffic} network={network} direction={direction}
-                activity={activity} measured={measured} topUsage={topUsage} highlight={activeCategoryId} demo={demo} onOpenSettings={openAppSettings} />)}</div>}
+                activity={activity} measured={measured} topUsage={topUsage} highlight={activeCategoryId} accessUnknown={unknownSpecial.length > 0}
+                demo={demo} onOpenSettings={openAppSettings} onOpenSpecial={openSpecialAccess} />)}</div>}
           </section>
-          <footer className="content-footer"><span>◈ Local only. No packet capture, VPN, analytics, or cloud sync.</span><span>{snapshot ? `Updated ${new Date(snapshot.generatedAt).toLocaleTimeString()}` : 'Waiting for device data'}</span></footer>
+          </>}
+          <footer className="content-footer"><span>◈ Local only. No packet capture, analytics, or cloud sync.</span><span>{snapshot ? `Updated ${new Date(snapshot.generatedAt).toLocaleTimeString()}` : 'Waiting for device data'}</span></footer>
           <p className="fine-print">Android statistics may be delayed or incomplete and exclude apps hidden by package visibility rules. They are not carrier billing records. Permissions can only be changed by you in system Settings; some grants cannot be revoked. iOS does not allow an ordinary app to inspect other apps’ traffic or permissions.</p>
         </div>
       </main>

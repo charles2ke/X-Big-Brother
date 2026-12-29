@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import type { Page, TestInfo } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import { demoSnapshot } from '../../src/traffic'
 
 test('browser starts honestly empty and makes no third-party requests', async ({ page }) => {
@@ -180,7 +181,7 @@ test('demo permissions summarize sensitive access and filter by category or perm
   await page.getByRole('button', { name: 'Explore demo' }).click()
   await page.getByRole('button', { name: 'App permissions', exact: true }).click()
   const names = page.locator('.app-row .app-name > strong')
-  await expect(page.locator('.stat').nth(3).locator('strong')).toHaveText('5')
+  await expect(page.locator('.stat').nth(3).locator('strong')).toHaveText('6')
   await expect(names).toHaveText(['Social Club', 'Music', 'Mail', 'Maps', 'Streamline', 'Web Browser'])
   await expect(page.locator('.app-row').first()).toContainText('7 grants')
 
@@ -204,7 +205,8 @@ test('demo permissions summarize sensitive access and filter by category or perm
 
   await page.getByRole('button', { name: /^Social Club/ }).click()
   const detail = page.locator('.app-detail')
-  await expect(detail.locator('.permission strong').first()).toHaveText('Camera')
+  await expect(detail.locator('.permission strong').first()).toHaveText('Display over other apps')
+  await expect(detail.locator('.permission strong').nth(1)).toHaveText('Camera')
   await expect(detail.getByText('Have full network access')).toBeHidden()
   await detail.getByText('Other permissions (2)').click()
   await expect(detail.getByText('Have full network access')).toBeVisible()
@@ -214,7 +216,7 @@ test('demo permissions summarize sensitive access and filter by category or perm
   await expect(names.first()).toHaveText('Streamline')
 })
 
-type NativeOptions = { denied?: boolean; fail?: boolean; unavailable?: boolean; payload?: unknown }
+type NativeOptions = { denied?: boolean; fail?: boolean; noVpn?: boolean; unavailable?: boolean; payload?: unknown }
 type NativeWindow = { nativeCalls: { plugin: string; method: string; args: unknown }[]; nextRead?: 'hold' | 'fail' | 'busy'; release?: () => void }
 
 async function mockNative(page: Page, platform: 'android' | 'ios', options: NativeOptions = {}) {
@@ -223,18 +225,34 @@ async function mockNative(page: Page, platform: 'android' | 'ios', options: Nati
   snapshot.accessGranted = !options.denied
   if (options.denied) snapshot.apps.forEach(app => { app.days = [] })
   if (options.unavailable) snapshot.unavailableNetworks = ['mobile']
-  await page.addInitScript(({ platform, payload, fail }) => {
+  await page.addInitScript(({ platform, payload, fail, noVpn }) => {
     const target = window as unknown as Record<string, unknown> & NativeWindow
     target.CapacitorCustomPlatform = { name: platform }
     target.nativeCalls = []
+    let blocking: unknown = { enabled: false, rules: {}, stopped: null }
     target.Capacitor = {
       PluginHeaders: [
-        { name: 'TrafficMonitor', methods: ['getSnapshot', 'openUsageSettings', 'openAppSettings'].map(name => ({ name, rtype: 'promise' })) },
+        { name: 'TrafficMonitor', methods: ['getSnapshot', 'getUsage', 'openUsageSettings', 'openAppSettings', 'openSpecialAccessSettings', 'savePlan',
+          'getAlertStatus', 'getBlocking', 'setBlocking', 'shareReport', 'printReport', 'clearLocalData'].map(name => ({ name, rtype: 'promise' })) },
         { name: 'DeviceSettings', methods: [{ name: 'openAppSettings', rtype: 'promise' }] },
       ],
       nativePromise: async (plugin: string, method: string, args: unknown) => {
         target.nativeCalls.push({ plugin, method, args })
         if (fail) throw new Error('Native unavailable')
+        if (method === 'savePlan' || method === 'getAlertStatus') return { notifications: true }
+        if (method === 'getBlocking') return blocking
+        if (method === 'setBlocking') {
+          const wanted = args as { enabled: boolean; rules: object }
+          blocking = { ...wanted, enabled: wanted.enabled && !noVpn, stopped: wanted.enabled && noVpn ? 'failed' : null }
+          return blocking
+        }
+        if (method === 'getUsage') {
+          // The latest periods carry 1.6 GB of mobile background traffic for the first app, the earlier week none.
+          const recent = (args as { end: number }).end > Date.now() - 86_400_000
+          const mobile = recent ? 1.6 * 1024 ** 3 : 0
+          return { accessGranted: true, unavailableNetworks: [], apps: [{ id: 'demo-0', wifi: 0, mobile: Math.round(mobile), wifiSent: 0,
+            mobileSent: 0, wifiBackground: 0, mobileBackground: Math.round(mobile), wifiBackgroundSent: 0, mobileBackgroundSent: 0 }] }
+        }
         if (method !== 'getSnapshot') return undefined
         // A test can script the next read: hold it until release(), or reject it as the plugin does.
         const next = target.nextRead
@@ -245,7 +263,7 @@ async function mockNative(page: Page, platform: 'android' | 'ios', options: Nati
         return payload
       },
     }
-  }, { platform, payload: options.payload ?? snapshot, fail: options.fail })
+  }, { platform, payload: options.payload ?? snapshot, fail: options.fail, noVpn: options.noVpn })
 }
 
 const nextRead = (page: Page, next: NativeWindow['nextRead']) =>
@@ -462,4 +480,133 @@ test('iOS states restrictions and opens only its own app settings', async ({ pag
   await page.getByRole('button', { name: 'Open this app’s Settings' }).click()
   expect(await page.evaluate(() => (window as unknown as { nativeCalls: unknown[] }).nativeCalls))
     .toEqual([{ plugin: 'DeviceSettings', method: 'openAppSettings', args: undefined }])
+})
+
+const openPlan = (page: Page) => page.getByRole('button', { name: 'Plan & history' }).click()
+const panel = (page: Page, name: string) => page.getByRole('region', { name, exact: true })
+const callsTo = (page: Page, method: string) =>
+  page.evaluate(method => (window as unknown as NativeWindow).nativeCalls.filter(call => call.method === method).map(call => call.args), method)
+const storedKeys = (page: Page) => page.evaluate(() => Object.keys(localStorage).sort())
+
+test('special access is listed, filtered and reviewed in Settings', async ({ page }, testInfo) => {
+  await mockNative(page, 'android', { payload: { ...demoSnapshot(7), unavailableSpecialAccess: ['device-admin'] } })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'App permissions', exact: true }).click()
+  await expect(page.getByText('Android did not report device admin.')).toBeVisible()
+  await page.getByRole('button', { name: 'Accessibility 1 of 6 app groups' }).click()
+  await expect(page.locator('.app-row .app-name > strong')).toHaveText(['Web Browser'])
+  await page.getByRole('button', { name: /^Web Browser/ }).click()
+  await capture(page, testInfo, 'special-access')
+  await page.getByRole('button', { name: 'Review in Settings' }).click()
+  expect(await callsTo(page, 'openSpecialAccessSettings')).toEqual([{ access: 'accessibility' }])
+})
+
+test('demo plan, history, changes and exports stay sample-only and unstored', async ({ page }, testInfo) => {
+  await page.goto('/')
+  await openPlan(page)
+  await expect(page.getByText('need the Android app')).toBeVisible()
+  await page.getByRole('button', { name: 'Explore demo' }).click()
+  await expect(panel(page, 'Data plan').locator('.meter')).toBeVisible()
+  await expect(panel(page, 'What changed')).toContainText('New app Music')
+  await expect(panel(page, 'What changed')).toContainText('Web Browser: Accessibility')
+  await expect(panel(page, 'History').locator('tbody tr').first()).toContainText('of')
+  await expect(page.getByRole('button', { name: 'Turn on blocking' })).toBeDisabled()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await capture(page, testInfo, 'plan-and-history')
+
+  const downloading = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Export CSV' }).click()
+  const download = await downloading
+  expect(download.suggestedFilename()).toMatch(/^x-big-brother-sample-.*\.csv$/)
+  const csv = await readFile(await download.path(), 'utf8')
+  expect(csv).toContain('SAMPLE DATA')
+  expect(csv).toContain('not carrier billing records')
+
+  await page.evaluate(() => { window.print = () => undefined })
+  await page.getByRole('button', { name: 'Print summary' }).click()
+  await page.emulateMedia({ media: 'print' })
+  await expect(page.locator('.print-report')).toBeVisible()
+  await expect(page.locator('.print-report')).toContainText('not carrier billing records')
+  await expect(page.locator('.shell')).toBeHidden()
+  await page.emulateMedia({ media: 'screen' })
+  await page.evaluate(() => dispatchEvent(new Event('afterprint')))
+  await expect(page.locator('.print-report')).toHaveCount(0)
+  expect(await storedKeys(page)).toEqual([])
+})
+
+test('Android plan and history are opt-in, survive a reload and can be wiped', async ({ page }) => {
+  await mockNative(page, 'android', { payload: demoSnapshot(30) })
+  await page.goto('/')
+  await openPlan(page)
+  await expect(panel(page, 'What changed')).toContainText('Background spike Streamline: 0 B → 1.6 GB')
+  expect(await storedKeys(page)).toEqual([])
+  await page.getByLabel('Mobile allowance (GB)').fill('2')
+  await page.getByLabel('Resets on day').fill('5')
+  await page.getByLabel(/Notify me/).check()
+  await page.getByRole('button', { name: 'Save plan' }).click()
+  await expect(panel(page, 'Data plan')).toContainText('1.6 GB of 2.0 GB')
+  await expect(panel(page, 'Data plan')).toContainText('passed your 75% warning')
+  expect(await callsTo(page, 'savePlan')).toEqual([{ allowanceBytes: 2 * 1024 ** 3, resetDay: 5, thresholds: [75, 90, 100], excluded: [], notify: true }])
+  await page.getByText('Zero-rated or excluded apps (0)').click()
+  await page.getByLabel('Exclude Streamline from plan').check()
+  await page.getByRole('button', { name: 'Save plan' }).click()
+  await expect(panel(page, 'Data plan')).toContainText('0 B of 2.0 GB')
+
+  await page.getByRole('button', { name: 'Turn on history' }).click()
+  await expect(page.getByText('History is on.')).toBeVisible()
+  expect(await storedKeys(page)).toEqual(['xbb.history', 'xbb.plan'])
+  await page.reload()
+  await openPlan(page)
+  await expect(panel(page, 'Data plan')).toContainText('0 B of 2.0 GB')
+  await expect(panel(page, 'What changed')).toContainText('No new apps or sensitive access.')
+  await page.getByLabel('Recorded history').check()
+  await page.getByRole('button', { name: 'Export JSON' }).click()
+  const [shared] = await callsTo(page, 'shareReport') as { filename: string; content: string }[]
+  expect(shared.filename).toMatch(/^x-big-brother-device-.*\.json$/)
+  expect(JSON.parse(shared.content).caveats.length).toBeGreaterThan(3)
+
+  await page.getByRole('button', { name: 'Delete all local data' }).click()
+  await page.getByRole('button', { name: 'Delete everything permanently' }).click()
+  await expect(page.getByText('All local data deleted.')).toBeVisible()
+  expect(await storedKeys(page)).toEqual([])
+  expect(await callsTo(page, 'clearLocalData')).toHaveLength(1)
+})
+
+test('damaged history is reported and never overwritten', async ({ page }) => {
+  await mockNative(page, 'android')
+  await page.addInitScript(() => localStorage.setItem('xbb.history', '{broken'))
+  await page.goto('/')
+  await openPlan(page)
+  await expect(panel(page, 'History')).toContainText('Stored history is damaged')
+  expect(await page.evaluate(() => localStorage.getItem('xbb.history'))).toBe('{broken')
+  await expect(page.getByRole('button', { name: 'Turn on history' })).toHaveCount(0)
+})
+
+test('blocking is off by default, warns about the VPN slot and confirms its state', async ({ page }) => {
+  await mockNative(page, 'android')
+  await page.goto('/')
+  await openPlan(page)
+  const blocking = panel(page, 'App blocking')
+  await expect(blocking).toContainText('Blocking is off · no app is blocked')
+  await expect(blocking).toContainText('Turning this on disconnects any other VPN')
+  const turnOn = page.getByRole('button', { name: 'Turn on blocking' })
+  await expect(turnOn).toBeDisabled()
+  await blocking.getByText('Apps to block (0)').click()
+  await page.getByLabel('Block Mail: Roaming only').check()
+  await turnOn.click()
+  await expect(blocking).toContainText('Blocking is on')
+  expect((await callsTo(page, 'setBlocking')).at(-1)).toEqual({ enabled: true, rules: { 'example.demo.mail': ['roaming'] } })
+  await page.getByRole('button', { name: 'Turn off blocking' }).click()
+  await expect(blocking).toContainText('Blocking is off')
+})
+
+test('blocking that Android refuses is shown as off', async ({ page }) => {
+  await mockNative(page, 'android', { noVpn: true })
+  await page.goto('/')
+  await openPlan(page)
+  await page.getByText('Apps to block (0)').click()
+  await page.getByLabel('Block Mail: Wi-Fi').check()
+  await page.getByRole('button', { name: 'Turn on blocking' }).click()
+  await expect(page.getByText('Blocking did not start. No app is blocked.')).toBeVisible()
+  await expect(panel(page, 'App blocking')).toContainText('All apps are online.')
 })

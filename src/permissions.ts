@@ -2,8 +2,11 @@ import type { AppUsage, Permission } from './traffic.ts'
 
 export type CategoryId = 'camera' | 'microphone' | 'location' | 'contacts' | 'calendar' | 'sms' | 'phone'
   | 'call-logs' | 'photos' | 'audio' | 'files' | 'nearby' | 'health' | 'activity' | 'notifications'
+/** Powerful access Android grants through its own Settings screens instead of a runtime permission. */
+export type SpecialAccessId = 'accessibility' | 'usage-access' | 'overlay' | 'notification-access' | 'device-admin'
+export interface SpecialAccess { id: SpecialAccessId; label: string; detail: string }
 export interface PermissionCategory { id: CategoryId; label: string }
-export interface CategoryCount { category: PermissionCategory; apps: number }
+export interface CategoryCount<T = PermissionCategory> { category: T; apps: number }
 
 const android = (...names: string[]) => names.map(name => `android.permission.${name}`)
 
@@ -30,6 +33,14 @@ const groups: [CategoryId, string, string[]][] = [
   ['notifications', 'Notifications', android('POST_NOTIFICATIONS')],
 ]
 
+export const specialAccess: readonly SpecialAccess[] = [
+  { id: 'accessibility', label: 'Accessibility', detail: 'Can read the screen and act for you' },
+  { id: 'usage-access', label: 'Usage access', detail: 'Can see which apps you use and their traffic' },
+  { id: 'overlay', label: 'Display over other apps', detail: 'Can draw on top of other apps' },
+  { id: 'notification-access', label: 'Notification access', detail: 'Can read and dismiss notifications' },
+  { id: 'device-admin', label: 'Device admin', detail: 'Can enforce device policies such as locking' },
+]
+
 export const categories: readonly PermissionCategory[] = groups.map(([id, label]) => ({ id, label }))
 const byPermission = new Map(groups.flatMap(([id, , permissions]) =>
   permissions.map(permission => [permission, categories.find(category => category.id === id)!] as const)))
@@ -47,10 +58,21 @@ export function allowedCategories(app: AppUsage): PermissionCategory[] {
   return categories.filter(category => allowed.has(category.id))
 }
 
+/** Special access enabled for this app group, in display order. */
+export function allowedSpecialAccess(app: AppUsage): SpecialAccess[] {
+  return specialAccess.filter(entry => app.specialAccess.includes(entry.id))
+}
+
 /** How many app groups are allowed each sensitive category; categories nobody holds are omitted. */
 export function categorySummary(apps: AppUsage[]): CategoryCount[] {
   const allowed = apps.map(app => allowedCategories(app))
   return categories.map(category => ({ category, apps: allowed.filter(list => list.includes(category)).length }))
+    .filter(entry => entry.apps > 0)
+}
+
+/** How many app groups have each kind of special access; kinds nobody holds are omitted. */
+export function specialAccessSummary(apps: AppUsage[]): CategoryCount<SpecialAccess>[] {
+  return specialAccess.map(category => ({ category, apps: apps.filter(app => app.specialAccess.includes(category.id)).length }))
     .filter(entry => entry.apps > 0)
 }
 
@@ -65,10 +87,11 @@ export function groupPermissions(permissions: Permission[]): { sensitive: Permis
   }
 }
 
-/** Case-insensitive match on any requested permission's label, ID, or sensitive category. */
+/** Case-insensitive match on any requested permission's label, ID, or sensitive category, or on enabled special access. */
 export function matchesPermission(app: AppUsage, search: string): boolean {
   const query = search.trim().toLocaleLowerCase()
   return app.permissions.some(permission =>
     `${permission.label} ${permission.id} ${permissionCategory(permission.id)?.label ?? ''}`
       .toLocaleLowerCase().includes(query))
+    || allowedSpecialAccess(app).some(entry => entry.label.toLocaleLowerCase().includes(query))
 }
