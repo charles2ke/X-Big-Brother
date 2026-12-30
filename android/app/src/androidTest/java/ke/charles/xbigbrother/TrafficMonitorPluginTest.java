@@ -57,6 +57,7 @@ public class TrafficMonitorPluginTest {
             assertEquals(2, unavailableNames.size());
         }
         assertTrue(call.result.getBoolean("backgroundAvailable"));
+        assertNotNull(call.result.getJSONArray("unavailableSpecialAccess"));
         JSONArray apps = call.result.getJSONArray("apps");
         Set<String> ids = new HashSet<>();
         boolean foundSelf = false;
@@ -85,6 +86,10 @@ public class TrafficMonitorPluginTest {
                     assertTrue("Background received bytes must be part of those received",
                         background - backgroundSent <= total - sent);
                 }
+            }
+            JSONArray special = app.getJSONArray("specialAccess");
+            for (int s = 0; s < special.length(); s++) {
+                assertNotNull("Special access must have a Settings screen", SpecialAccess.settings(special.getString(s)));
             }
             JSONArray packages = app.getJSONArray("packages");
             for (int p = 0; p < packages.length(); p++) {
@@ -123,6 +128,75 @@ public class TrafficMonitorPluginTest {
     }
 
     @Test
+    public void rejectsInvalidUsagePeriodsReportsAndRules() {
+        ResultCall usage = new ResultCall("getUsage", data("start", 0L, "end", 200 * TrafficData.DAY_MILLIS));
+        plugin.getUsage(usage);
+        assertEquals("INVALID_RANGE", usage.error);
+
+        ResultCall report = new ResultCall("shareReport",
+            data("filename", "../report.csv", "mimeType", "text/csv", "content", "x"));
+        plugin.shareReport(report);
+        assertEquals("INVALID_REPORT", report.error);
+
+        JSObject own = new JSObject();
+        own.put(context.getPackageName(), new JSONArray().put("wifi"));
+        ResultCall rules = new ResultCall("setBlocking", data("enabled", true, "rules", own));
+        plugin.setBlocking(rules);
+        assertEquals("INVALID_RULES", rules.error);
+
+        ResultCall access = new ResultCall("openSpecialAccessSettings", data("access", "unknown"));
+        plugin.openSpecialAccessSettings(access);
+        assertEquals("INVALID_ACCESS", access.error);
+    }
+
+    @Test
+    public void usageForAPeriodMatchesTheAccessState() throws Exception {
+        long now = System.currentTimeMillis();
+        ResultCall call = new ResultCall("getUsage", data("start", now - TrafficData.DAY_MILLIS, "end", now));
+        plugin.getUsage(call);
+        assertTrue(call.finished.await(90, TimeUnit.SECONDS));
+        assertNull(call.error);
+        if (!call.result.getBoolean("accessGranted")) {
+            assertEquals(2, call.result.getJSONArray("unavailableNetworks").length());
+            assertEquals(0, call.result.getJSONArray("apps").length());
+        }
+    }
+
+    @Test
+    public void blockingStaysOffUntilTurnedOnAndLocalDataCanBeWiped() throws Exception {
+        ResultCall clear = new ResultCall("clearLocalData", new JSObject());
+        plugin.clearLocalData(clear);
+        assertTrue(clear.finished.await(10, TimeUnit.SECONDS));
+        assertNull(clear.error);
+
+        JSObject rule = new JSObject();
+        rule.put("com.example.app", new JSONArray().put("roaming"));
+        ResultCall save = new ResultCall("setBlocking", data("enabled", false, "rules", rule));
+        plugin.setBlocking(save);
+        assertTrue(save.finished.await(10, TimeUnit.SECONDS));
+        assertFalse(save.result.getBoolean("enabled"));
+        assertEquals("roaming", save.result.getJSONObject("rules").getJSONArray("com.example.app").getString(0));
+
+        clear = new ResultCall("clearLocalData", new JSObject());
+        plugin.clearLocalData(clear);
+        assertTrue(clear.finished.await(10, TimeUnit.SECONDS));
+        ResultCall read = new ResultCall("getBlocking", new JSObject());
+        plugin.getBlocking(read);
+        assertTrue(read.finished.await(10, TimeUnit.SECONDS));
+        assertFalse(read.result.getBoolean("enabled"));
+        assertEquals(0, read.result.getJSONObject("rules").length());
+        assertTrue(read.result.isNull("stopped"));
+    }
+
+    private static JSObject data(Object... entries) {
+        JSObject result = new JSObject();
+        for (int i = 0; i < entries.length; i += 2) {
+            result.put((String) entries[i], entries[i + 1]);
+        }
+        return result;
+    }
+
+    @Test
     public void manifestDoesNotRequestNetworkOrPhonePrivilegesOrAllowBackup() throws Exception {
         PackageInfo info = context.getPackageManager().getPackageInfo(
             context.getPackageName(), PackageManager.GET_PERMISSIONS);
@@ -150,6 +224,11 @@ public class TrafficMonitorPluginTest {
         @Override
         public void resolve(JSObject value) {
             result = value;
+            finished.countDown();
+        }
+
+        @Override
+        public void resolve() {
             finished.countDown();
         }
 

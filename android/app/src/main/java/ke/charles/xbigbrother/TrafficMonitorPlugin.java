@@ -1,42 +1,65 @@
 package ke.charles.xbigbrother;
 
-import android.app.AppOpsManager;
-import android.app.usage.NetworkStats;
+import android.app.Activity;
 import android.app.usage.NetworkStatsManager;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.PermissionInfo;
-import android.content.pm.ResolveInfo;
 import android.net.ConnectivityManager;
 import android.net.Uri;
+import android.net.VpnService;
 import android.os.Build;
-import android.os.Process;
+import android.print.PrintAttributes;
+import android.print.PrintManager;
 import android.provider.Settings;
 import android.text.TextUtils;
+import androidx.activity.result.ActivityResult;
+import androidx.core.content.FileProvider;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
-@CapacitorPlugin(name = "TrafficMonitor")
+@CapacitorPlugin(
+    name = "TrafficMonitor",
+    permissions = @Permission(alias = TrafficMonitorPlugin.NOTIFICATIONS, strings = "android.permission.POST_NOTIFICATIONS")
+)
 public class TrafficMonitorPlugin extends Plugin {
+    static final String NOTIFICATIONS = "notifications";
+    private static final long MAX_USAGE_RANGE_MILLIS = 100 * TrafficData.DAY_MILLIS;
+    private static final Pattern REPORT_NAME = Pattern.compile("[a-z0-9-]{1,100}\\.(csv|json)");
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final AtomicBoolean reading = new AtomicBoolean();
 
@@ -69,6 +92,87 @@ public class TrafficMonitorPlugin extends Plugin {
         }
     }
 
+    private static JSObject counters(long[] bytes) {
+        JSObject result = new JSObject();
+        for (int i = 0; i < TrafficData.DAY_FIELDS.length; i++) {
+            result.put(TrafficData.DAY_FIELDS[i], bytes[i]);
+        }
+        return result;
+    }
+
+    /** Per-app totals for one period, for billing cycles and comparisons that do not follow UTC days. */
+    @PluginMethod
+    public void getUsage(PluginCall call) {
+        Object from = call.getData().opt("start");
+        Object to = call.getData().opt("end");
+        long start = from instanceof Number ? ((Number) from).longValue() : -1;
+        long end = to instanceof Number ? ((Number) to).longValue() : -1;
+        if (start < 0 || end <= start || end - start > MAX_USAGE_RANGE_MILLIS) {
+            call.reject("Choose a period of at most 100 days.", "INVALID_RANGE");
+            return;
+        }
+        run(call, "Unable to read Android usage for this period.", () -> call.resolve(usage(start, end)));
+    }
+
+    private JSObject usage(long start, long end) {
+        Set<String> unavailable = new LinkedHashSet<>();
+        Map<Integer, long[]> wifi = null;
+        Map<Integer, long[]> mobile = null;
+        NetworkStatsManager manager = getContext().getSystemService(NetworkStatsManager.class);
+        if (manager != null && UsageReader.hasUsageAccess(getContext())) {
+            Set<String> ignored = new LinkedHashSet<>();
+            wifi = UsageReader.queryTransport(manager, ConnectivityManager.TYPE_WIFI, start, end, ignored);
+            // Android 7–9 needs phone identifiers for mobile totals; see snapshot().
+            mobile = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ? null
+                : UsageReader.queryTransport(manager, ConnectivityManager.TYPE_MOBILE, start, end, ignored);
+        }
+        // Checked last: access can be revoked while the queries are in progress.
+        boolean access = UsageReader.hasUsageAccess(getContext());
+        TrafficData.updateAvailability(unavailable, access ? wifi : null, access ? mobile : null);
+        JSArray apps = new JSArray();
+        if (access) {
+            Set<Integer> uids = new TreeSet<>();
+            for (String name : UsageReader.launcherPackages(getContext())) {
+                try {
+                    uids.add(getContext().getPackageManager().getApplicationInfo(name, 0).uid);
+                } catch (PackageManager.NameNotFoundException ignored) {
+                    // The app was removed after the launcher query.
+                }
+            }
+            for (int uid : uids) {
+                long[] bytes = TrafficData.dayCounters(uid, wifi, mobile);
+                if (bytes != null) {
+                    JSObject app = counters(bytes);
+                    app.put("id", "uid:" + uid);
+                    apps.put(app);
+                }
+            }
+        }
+        JSObject result = new JSObject();
+        result.put("accessGranted", access);
+        result.put("unavailableNetworks", new JSArray(new ArrayList<>(unavailable)));
+        result.put("apps", apps);
+        return result;
+    }
+
+    private interface Task {
+        void run() throws Exception;
+    }
+
+    private void run(PluginCall call, String failure, Task task) {
+        try {
+            worker.execute(() -> {
+                try {
+                    task.run();
+                } catch (Exception error) {
+                    call.reject(failure, "FAILED", error);
+                }
+            });
+        } catch (RejectedExecutionException error) {
+            call.reject("The app is closing.", "UNAVAILABLE");
+        }
+    }
+
     private JSObject snapshot(int days) {
         long now = System.currentTimeMillis();
         Set<String> warnings = new LinkedHashSet<>();
@@ -78,9 +182,12 @@ public class TrafficMonitorPlugin extends Plugin {
         warnings.add("Days and query intervals use UTC; today is partial. Android counters can lag, "
             + "be rounded to reporting buckets, or be unavailable. No live packet capture is performed.");
         warnings.add("Permissions are Android's declared permission grant flags, not evidence of use. "
-            + "App-ops, special access and one-time restrictions may differ; review Android Settings.");
-        Map<Integer, AppGroup> groups = inventory(warnings);
-        boolean access = hasUsageAccess();
+            + "One-time and app-op restrictions may differ; review Android Settings.");
+        warnings.add("Special access covers accessibility, usage access, display over other apps, notification access "
+            + "and device admin, as Android reports them now. Other kinds are not checked.");
+        SpecialAccess special = new SpecialAccess(getContext());
+        Map<Integer, AppGroup> groups = inventory(warnings, special);
+        boolean access = UsageReader.hasUsageAccess(getContext());
         if (!access) {
             unavailableNetworks.add("wifi");
             unavailableNetworks.add("mobile");
@@ -97,7 +204,8 @@ public class TrafficMonitorPlugin extends Plugin {
                     if (Thread.currentThread().isInterrupted()) {
                         throw new IllegalStateException("Snapshot cancelled");
                     }
-                    Map<Integer, long[]> wifi = queryTransport(manager, ConnectivityManager.TYPE_WIFI, window, warnings);
+                    Map<Integer, long[]> wifi = UsageReader.queryTransport(manager,
+                        ConnectivityManager.TYPE_WIFI, window.start, window.end, warnings);
                     Map<Integer, long[]> mobile;
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                         // Android 10+ supports a null subscriber ID for aggregate mobile queries.
@@ -106,7 +214,8 @@ public class TrafficMonitorPlugin extends Plugin {
                         warnings.add("Mobile usage is unavailable on Android 7–9 without phone identifiers, "
                             + "which this app does not request. Mobile totals are unknown, not zero.");
                     } else {
-                        mobile = queryTransport(manager, ConnectivityManager.TYPE_MOBILE, window, warnings);
+                        mobile = UsageReader.queryTransport(manager,
+                            ConnectivityManager.TYPE_MOBILE, window.start, window.end, warnings);
                     }
                     // Any failed day invalidates this transport's totals for the entire snapshot.
                     // The other transport remains usable, including on Android 7–9.
@@ -118,17 +227,14 @@ public class TrafficMonitorPlugin extends Plugin {
                         if (bytes == null) {
                             continue;
                         }
-                        JSObject day = new JSObject();
+                        JSObject day = counters(bytes);
                         day.put("date", window.date);
-                        for (int i = 0; i < TrafficData.DAY_FIELDS.length; i++) {
-                            day.put(TrafficData.DAY_FIELDS[i], bytes[i]);
-                        }
                         group.days.put(day);
                     }
                 }
             }
             // Access can be revoked while the background queries are in progress.
-            access = hasUsageAccess();
+            access = UsageReader.hasUsageAccess(getContext());
             if (!access) {
                 unavailableNetworks.add("wifi");
                 unavailableNetworks.add("mobile");
@@ -151,32 +257,19 @@ public class TrafficMonitorPlugin extends Plugin {
         result.put("apps", apps);
         result.put("warnings", new JSArray(new ArrayList<>(warnings)));
         result.put("unavailableNetworks", new JSArray(new ArrayList<>(unavailableNetworks)));
+        result.put("unavailableSpecialAccess", new JSArray(new ArrayList<>(special.unavailable)));
         // Every day carries the foreground/background split read in queryTransport.
         result.put("backgroundAvailable", true);
         return result;
     }
 
     @SuppressWarnings("deprecation")
-    private Set<String> launcherPackages() {
-        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        Set<String> packages = new java.util.TreeSet<>();
-        // Query the launcher intent, not all installed packages. Android package visibility
-        // is deliberately limited by the matching <queries> entry in the manifest.
-        for (ResolveInfo info : getContext().getPackageManager().queryIntentActivities(launcher, 0)) {
-            if (info.activityInfo != null) {
-                packages.add(info.activityInfo.packageName);
-            }
-        }
-        return packages;
-    }
-
-    @SuppressWarnings("deprecation")
-    private Map<Integer, AppGroup> inventory(Set<String> warnings) {
+    private Map<Integer, AppGroup> inventory(Set<String> warnings, SpecialAccess special) {
         PackageManager pm = getContext().getPackageManager();
         Map<Integer, AppGroup> groups = new TreeMap<>();
         // Most apps request the same common permissions; look each label up once per snapshot.
         Map<String, String> permissionLabels = new HashMap<>();
-        for (String packageName : launcherPackages()) {
+        for (String packageName : UsageReader.launcherPackages(getContext())) {
             try {
                 PackageInfo info = pm.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS);
                 ApplicationInfo app = info.applicationInfo;
@@ -186,6 +279,7 @@ public class TrafficMonitorPlugin extends Plugin {
                 AppGroup group = groups.computeIfAbsent(app.uid, AppGroup::new);
                 group.packages.add(packageName);
                 group.labels.add(pm.getApplicationLabel(app).toString());
+                group.special.addAll(special.of(info));
                 if (info.requestedPermissions == null) {
                     continue;
                 }
@@ -226,54 +320,6 @@ public class TrafficMonitorPlugin extends Plugin {
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private Map<Integer, long[]> queryTransport(
-        NetworkStatsManager manager, int transport, TrafficData.Window window, Set<String> warnings
-    ) {
-        String label = transport == ConnectivityManager.TYPE_WIFI ? "Wi-Fi" : "Mobile";
-        // Summary buckets contain per-UID totals. One query per transport/day (at most
-        // 60 calls) avoids a separate expensive Binder query for every visible app.
-        try (NetworkStats stats = manager.querySummary(transport, null, window.start, window.end)) {
-            if (stats == null) {
-                warnings.add(label + " statistics are unavailable. This network's totals are unknown, not zero.");
-                return null;
-            }
-            Map<Integer, long[]> totals = new HashMap<>();
-            NetworkStats.Bucket bucket = new NetworkStats.Bucket();
-            while (stats.hasNextBucket()) {
-                if (!stats.getNextBucket(bucket)) {
-                    throw new IllegalStateException("Incomplete Android statistics");
-                }
-                // Summary buckets are split by state. Like Android Settings, count everything not
-                // attributed to the foreground (an app on screen or running a foreground service)
-                // as background.
-                boolean background = bucket.getState() != NetworkStats.Bucket.STATE_FOREGROUND;
-                TrafficData.addBytes(totals, bucket.getUid(), bucket.getRxBytes(), bucket.getTxBytes(), background);
-            }
-            return totals;
-        } catch (SecurityException error) {
-            warnings.add(label + " statistics were denied by Android. This network's totals are unknown, not zero.");
-            return null;
-        } catch (Exception error) {
-            warnings.add(label + " statistics could not be read. This network's totals are unknown, not zero.");
-            return null;
-        }
-    }
-
-    @SuppressWarnings("deprecation")
-    private boolean hasUsageAccess() {
-        AppOpsManager ops = getContext().getSystemService(AppOpsManager.class);
-        if (ops == null) {
-            return false;
-        }
-        try {
-            return ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
-                Process.myUid(), getContext().getPackageName()) == AppOpsManager.MODE_ALLOWED;
-        } catch (SecurityException error) {
-            return false;
-        }
-    }
-
     @PluginMethod
     public void openUsageSettings(PluginCall call) {
         Intent intent = new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS);
@@ -282,10 +328,237 @@ public class TrafficMonitorPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openSpecialAccessSettings(PluginCall call) {
+        Intent intent = SpecialAccess.settings(call.getString("access"));
+        if (intent == null) {
+            call.reject("Unknown special access.", "INVALID_ACCESS");
+            return;
+        }
+        openSettings(call, intent, new Intent(Settings.ACTION_SETTINGS));
+    }
+
+    @PluginMethod
+    public void savePlan(PluginCall call) {
+        if (!call.getData().optBoolean("notify", false) || Notices.enabled(getContext())
+            || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            storePlan(call);
+        } else {
+            requestPermissionForAlias(NOTIFICATIONS, call, "storePlan");
+        }
+    }
+
+    @PermissionCallback
+    private void storePlan(PluginCall call) {
+        try {
+            JSONObject plan = call.getData();
+            Set<Integer> thresholds = new TreeSet<>();
+            JSONArray wanted = plan.getJSONArray("thresholds");
+            for (int i = 0; i < wanted.length(); i++) {
+                thresholds.add(wanted.getInt(i));
+            }
+            if (!plan.getBoolean("notify") || thresholds.isEmpty()) {
+                PlanAlerts.stop(getContext());
+                call.resolve(alertStatus());
+                return;
+            }
+            long allowance = plan.getLong("allowanceBytes");
+            int resetDay = plan.getInt("resetDay");
+            Set<String> excluded = new HashSet<>();
+            JSONArray names = plan.getJSONArray("excluded");
+            for (int i = 0; i < names.length(); i++) {
+                excluded.add(names.getString(i));
+            }
+            if (allowance <= 0 || resetDay < 1 || resetDay > 31) {
+                call.reject("Check the plan's allowance and reset day.", "INVALID_PLAN");
+                return;
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                PlanAlerts.stop(getContext());
+                call.reject("Mobile usage is unavailable on Android 7–9, so it cannot be checked.", "UNSUPPORTED");
+                return;
+            }
+            if (!PlanAlerts.start(getContext(), allowance, resetDay, thresholds, excluded)) {
+                call.reject("Android could not schedule plan alerts.", "SCHEDULE_FAILED");
+                return;
+            }
+            call.resolve(alertStatus());
+        } catch (JSONException error) {
+            call.reject("The plan is incomplete.", "INVALID_PLAN", error);
+        }
+    }
+
+    @PluginMethod
+    public void getAlertStatus(PluginCall call) {
+        call.resolve(alertStatus());
+    }
+
+    private JSObject alertStatus() {
+        JSObject result = new JSObject();
+        result.put("notifications", Notices.enabled(getContext()));
+        return result;
+    }
+
+    @PluginMethod
+    public void getBlocking(PluginCall call) {
+        // Restarts the service if Android ended it, so "on" is only reported while it runs.
+        BlockingService.sync(getContext(), () -> call.resolve(blocking()));
+    }
+
+    private JSObject blocking() {
+        BlockingStore store = new BlockingStore(getContext());
+        JSObject rules = new JSObject();
+        for (Map.Entry<String, Set<String>> rule : store.rules().entrySet()) {
+            rules.put(rule.getKey(), new JSArray(new ArrayList<>(rule.getValue())));
+        }
+        JSObject result = new JSObject();
+        result.put("enabled", store.enabled());
+        result.put("rules", rules);
+        result.put("stopped", store.stopped() == null ? JSONObject.NULL : store.stopped());
+        return result;
+    }
+
+    @PluginMethod
+    public void setBlocking(PluginCall call) {
+        Map<String, Set<String>> rules = new HashMap<>();
+        JSONObject wanted = call.getData().optJSONObject("rules");
+        if (wanted == null) {
+            call.reject("Blocking rules are missing.", "INVALID_RULES");
+            return;
+        }
+        for (Iterator<String> names = wanted.keys(); names.hasNext();) {
+            String name = names.next();
+            JSONArray kinds = wanted.optJSONArray(name);
+            Set<String> known = new HashSet<>();
+            for (int i = 0; kinds != null && i < kinds.length(); i++) {
+                known.add(kinds.optString(i));
+            }
+            if (!BlockRules.validPackage(name) || known.isEmpty() || !BlockRules.KINDS.containsAll(known)
+                || name.equals(getContext().getPackageName())) {
+                call.reject("Choose apps and networks to block.", "INVALID_RULES");
+                return;
+            }
+            rules.put(name, known);
+        }
+        BlockingStore store = new BlockingStore(getContext());
+        boolean enable = call.getData().optBoolean("enabled", false) && !rules.isEmpty();
+        store.setRules(rules);
+        if (!enable || store.enabled()) {
+            applyBlocking(call, enable);
+            return;
+        }
+        // Android shows its own VPN consent dialog. Null means the user already approved this app.
+        Intent consent;
+        try {
+            consent = VpnService.prepare(getContext());
+        } catch (RuntimeException error) {
+            call.reject("This device does not allow a local VPN.", "VPN_UNAVAILABLE", error);
+            return;
+        }
+        if (consent == null) {
+            applyBlocking(call, true);
+            return;
+        }
+        try {
+            startActivityForResult(call, consent, "vpnConsent");
+        } catch (ActivityNotFoundException error) {
+            call.reject("This device does not allow a local VPN.", "VPN_UNAVAILABLE", error);
+        }
+    }
+
+    @ActivityCallback
+    private void vpnConsent(PluginCall call, ActivityResult result) {
+        if (call != null) {
+            applyBlocking(call, result.getResultCode() == Activity.RESULT_OK);
+        }
+    }
+
+    private void applyBlocking(PluginCall call, boolean enable) {
+        new BlockingStore(getContext()).setState(enable, null);
+        Notices.cancel(getContext(), Notices.BLOCKING_STOPPED);
+        BlockingService.sync(getContext(), () -> call.resolve(blocking()));
+    }
+
+    @PluginMethod
+    public void shareReport(PluginCall call) {
+        String filename = call.getString("filename");
+        String mimeType = call.getString("mimeType");
+        String content = call.getString("content");
+        if (filename == null || content == null || !REPORT_NAME.matcher(filename).matches()
+            || !(filename.endsWith(".csv") ? "text/csv" : "application/json").equals(mimeType)) {
+            call.reject("This report cannot be shared.", "INVALID_REPORT");
+            return;
+        }
+        run(call, "The report could not be prepared.", () -> {
+            // Only the latest report is kept, in the private cache.
+            deleteReports();
+            File folder = reports();
+            if (!folder.mkdirs() && !folder.isDirectory()) {
+                throw new IOException("No report folder");
+            }
+            File file = createReportFile(folder, filename);
+            try (FileOutputStream output = new FileOutputStream(file)) {
+                output.write(content.getBytes(StandardCharsets.UTF_8));
+            }
+            Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", file);
+            Intent send = new Intent(Intent.ACTION_SEND).setType(mimeType).putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            // The chooser passes read access on only for URIs in the clip data.
+            send.setClipData(ClipData.newRawUri(filename, uri));
+            openSettings(call, Intent.createChooser(send, "Share report"), null);
+        });
+    }
+
+    private File reports() {
+        return new File(getContext().getCacheDir(), "reports");
+    }
+
+    static File createReportFile(File folder, String filename) throws IOException {
+        int extension = filename.lastIndexOf('.');
+        return File.createTempFile("report-" + filename.substring(0, extension) + "-", filename.substring(extension), folder);
+    }
+
+    private void deleteReports() throws IOException {
+        File[] files = reports().listFiles();
+        if (files != null) {
+            for (File file : files) {
+                if (!file.delete() && file.exists()) {
+                    throw new IOException("A report could not be deleted");
+                }
+            }
+        }
+    }
+
+    /** Prints the current page; the dashboard's print styles leave only the report. */
+    @PluginMethod
+    public void printReport(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            try {
+                String name = "X Big Brother report";
+                getActivity().getSystemService(PrintManager.class).print(name,
+                    getBridge().getWebView().createPrintDocumentAdapter(name), new PrintAttributes.Builder().build());
+                call.resolve();
+            } catch (RuntimeException error) {
+                call.reject("Printing is unavailable on this device.", "PRINT_UNAVAILABLE", error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void clearLocalData(PluginCall call) {
+        PlanAlerts.stop(getContext());
+        new BlockingStore(getContext()).clear();
+        Notices.cancel(getContext(), Notices.BLOCKING_STOPPED);
+        BlockingService.sync(getContext(), () -> run(call, "Some local data could not be deleted.", () -> {
+            deleteReports();
+            call.resolve();
+        }));
+    }
+
+    @PluginMethod
     public void openAppSettings(PluginCall call) {
         String packageName = call.getString("packageName");
         try {
-            if (packageName == null || !launcherPackages().contains(packageName)) {
+            if (packageName == null || !UsageReader.launcherPackages(getContext()).contains(packageName)) {
                 call.reject("Choose a currently installed visible app.", "INVALID_PACKAGE");
                 return;
             }
@@ -330,6 +603,7 @@ public class TrafficMonitorPlugin extends Plugin {
         // Shared-UID packages often share one label; show each label once in the group name.
         final Set<String> labels = new LinkedHashSet<>();
         final Map<String, JSObject> permissions = new TreeMap<>();
+        final Set<String> special = new LinkedHashSet<>();
         JSArray days = new JSArray();
 
         AppGroup(int uid) {
@@ -347,6 +621,7 @@ public class TrafficMonitorPlugin extends Plugin {
             result.put("packages", new JSArray(packages));
             result.put("days", days);
             result.put("permissions", new JSArray(new ArrayList<>(permissions.values())));
+            result.put("specialAccess", new JSArray(new ArrayList<>(special)));
             return result;
         }
     }

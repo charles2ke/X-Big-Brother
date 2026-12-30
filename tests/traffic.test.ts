@@ -7,7 +7,7 @@ type Background = Partial<Pick<DayUsage, 'wifiBackground' | 'mobileBackground' |
 const day = (date: string, wifi: number, mobile: number, wifiSent = 0, mobileSent = 0, background: Background = {}): DayUsage =>
   ({ date, wifi, mobile, wifiSent, mobileSent, wifiBackground: 0, mobileBackground: 0, wifiBackgroundSent: 0, mobileBackgroundSent: 0, ...background })
 const app = (name: string, days: DayUsage[], permissions: AppUsage['permissions'] = []): AppUsage =>
-  ({ id: name, name, packages: [`example.${name.toLowerCase()}`], days, permissions })
+  ({ id: name, name, packages: [`example.${name.toLowerCase()}`], days, permissions, specialAccess: [] })
 
 test('formats bytes including zero, unit boundaries, and invalid values', () => {
   assert.equal(bytesLabel(0), '0 B')

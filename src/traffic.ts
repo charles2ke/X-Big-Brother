@@ -1,5 +1,5 @@
-import { allowedCategories, matchesPermission } from './permissions.ts'
-import type { CategoryId } from './permissions.ts'
+import { allowedCategories, allowedSpecialAccess, matchesPermission } from './permissions.ts'
+import type { CategoryId, SpecialAccessId } from './permissions.ts'
 
 export type Network = 'all' | 'wifi' | 'mobile'
 export type Direction = 'both' | 'received' | 'sent'
@@ -23,6 +23,8 @@ export interface DayUsage {
   wifiBackgroundSent: number
   mobileBackgroundSent: number
 }
+/** Byte counters without a date, for one day or any other period. */
+export type Counters = Omit<DayUsage, 'date'>
 export interface Permission { id: string; label: string; granted: boolean }
 export interface AppUsage {
   id: string
@@ -30,6 +32,8 @@ export interface AppUsage {
   packages: string[]
   days: DayUsage[]
   permissions: Permission[]
+  /** Special access currently enabled for this app group; it is not part of `permissions`. */
+  specialAccess: SpecialAccessId[]
 }
 export interface Snapshot {
   accessGranted: boolean
@@ -39,6 +43,8 @@ export interface Snapshot {
   unavailableNetworks: ('wifi' | 'mobile')[]
   /** False when the OS reported no foreground/background split; the `*Background*` fields are then placeholders. */
   backgroundAvailable: boolean
+  /** Special access Android did not report; it is unknown, not absent. */
+  unavailableSpecialAccess: SpecialAccessId[]
 }
 
 export function bytesLabel(bytes: number): string {
@@ -57,7 +63,7 @@ export function dayKeys(days: Period, now = new Date()): string[] {
     new Date(midnight - (days - i - 1) * 86_400_000).toISOString().slice(0, 10))
 }
 
-export function bytesFor(day: DayUsage, kind: 'wifi' | 'mobile', direction: Direction = 'both', activity: Activity = 'all'): number {
+export function bytesFor(day: Counters, kind: 'wifi' | 'mobile', direction: Direction = 'both', activity: Activity = 'all'): number {
   const wifi = kind === 'wifi'
   let both = wifi ? day.wifi : day.mobile
   let sent = wifi ? day.wifiSent : day.mobileSent
@@ -73,7 +79,7 @@ export function bytesFor(day: DayUsage, kind: 'wifi' | 'mobile', direction: Dire
 }
 
 /** One day's bytes for a network, direction, and app state. */
-export function dayTotal(day: DayUsage, network: Network, direction: Direction = 'both', activity: Activity = 'all'): number {
+export function dayTotal(day: Counters, network: Network, direction: Direction = 'both', activity: Activity = 'all'): number {
   return (network !== 'mobile' ? bytesFor(day, 'wifi', direction, activity) : 0)
     + (network !== 'wifi' ? bytesFor(day, 'mobile', direction, activity) : 0)
 }
@@ -104,8 +110,8 @@ export interface AppFilter {
   direction?: Direction
   activity?: Activity
   sort?: SortOrder
-  /** Keep only app groups allowed a permission in this sensitive category. */
-  category?: CategoryId | null
+  /** Keep only app groups allowed this sensitive category or special access. */
+  category?: CategoryId | SpecialAccessId | null
   /** Also match requested permission labels, IDs, and categories. */
   matchPermissions?: boolean
 }
@@ -123,7 +129,7 @@ export function filterApps(apps: AppUsage[], search: string, network: Network,
     .map(app => ({
       app,
       usage: total(app.days, network, direction, activity),
-      sensitive: allowedCategories(app),
+      sensitive: [...allowedCategories(app), ...allowedSpecialAccess(app)],
       granted: app.permissions.filter(permission => permission.granted).length,
     }))
     .filter(row => !category || row.sensitive.some(entry => entry.id === category))
@@ -164,14 +170,14 @@ const grant = (id: string, label: string, granted = true): Permission =>
 
 // Fictional apps: `upload` is the share of each app's traffic that is sent rather than received, and
 // `background` the share Android would not attribute to the foreground.
-const demoApps: { name: string; upload: number; background: number; permissions: Permission[] }[] = [
+const demoApps: { name: string; upload: number; background: number; permissions: Permission[]; special?: SpecialAccessId[] }[] = [
   { name: 'Streamline', upload: 0.04, background: 0.08, permissions: [grant('POST_NOTIFICATIONS', 'Notifications'),
     grant('RECORD_AUDIO', 'Microphone', false), grant('WAKE_LOCK', 'Prevent phone from sleeping')] },
-  { name: 'Social Club', upload: 0.32, background: 0.35, permissions: [grant('CAMERA', 'Camera'),
+  { name: 'Social Club', upload: 0.32, background: 0.35, special: ['overlay'], permissions: [grant('CAMERA', 'Camera'),
     grant('RECORD_AUDIO', 'Microphone'), grant('READ_CONTACTS', 'Read your contacts'),
     grant('READ_MEDIA_IMAGES', 'Read photos'), grant('ACCESS_FINE_LOCATION', 'Precise location', false),
     grant('POST_NOTIFICATIONS', 'Notifications')] },
-  { name: 'Web Browser', upload: 0.09, background: 0.05, permissions: [grant('CAMERA', 'Camera', false),
+  { name: 'Web Browser', upload: 0.09, background: 0.05, special: ['accessibility'], permissions: [grant('CAMERA', 'Camera', false),
     grant('RECORD_AUDIO', 'Microphone', false), grant('ACCESS_FINE_LOCATION', 'Precise location', false)] },
   { name: 'Maps', upload: 0.14, background: 0.2, permissions: [grant('ACCESS_FINE_LOCATION', 'Precise location'),
     grant('ACCESS_COARSE_LOCATION', 'Approximate location'),
@@ -190,8 +196,9 @@ export function demoSnapshot(days: Period, now = new Date()): Snapshot {
     generatedAt: now.toISOString(),
     unavailableNetworks: [],
     backgroundAvailable: true,
+    unavailableSpecialAccess: [],
     warnings: ['Sample data only. These are fictional apps, not measurements from your device.'],
-    apps: demoApps.map(({ name, upload, background, permissions }, index) => ({
+    apps: demoApps.map(({ name, upload, background, permissions, special = [] }, index) => ({
       id: `demo-${index}`,
       name,
       packages: [`example.demo.${name.toLowerCase().replaceAll(' ', '')}`],
@@ -210,6 +217,7 @@ export function demoSnapshot(days: Period, now = new Date()): Snapshot {
       // Every demo app also holds the routine permissions nearly every Android app is granted at install.
       permissions: [grant('INTERNET', 'Have full network access'),
         grant('ACCESS_NETWORK_STATE', 'View network connections'), ...permissions],
+      specialAccess: [...special],
     })),
   }
 }
