@@ -54,7 +54,7 @@ Everything here is optional, off until you turn it on, stored only on the device
 - **What changed:** new apps and newly enabled sensitive or special access since your last review (needs history), and apps whose background traffic at least doubled, by 50 MB or more, over the last 7 days against the 7 before.
 - **History:** keeps daily totals for up to 400 days and compares billing cycles or months. It is recorded when you open the app, not in the background; opening it at least every 30 days avoids gaps. Missing days are shown as missing, not zero.
 - **Export:** CSV, JSON, or a printable summary, each with the accuracy caveats inside. Reports list your installed apps and go only where you share them.
-- **App blocking (Android):** block chosen apps on Wi-Fi, on mobile data, or only while roaming.
+- **App blocking (Android):** block chosen apps according to Android's current default network: Wi-Fi, mobile data, or mobile data while roaming. These choices do not enforce separate transport rules for apps that bind or select another simultaneous network.
   - It uses a local `VpnService`. Only blocked apps are routed into it, and their packets are discarded without being read.
   - Android allows one VPN at a time. Turning blocking on disconnects any other VPN, and starting another VPN stops blocking.
   - It fails open: if Android stops or refuses the VPN, all apps are online, the page says why, and a notification is shown if allowed.

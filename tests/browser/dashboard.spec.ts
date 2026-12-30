@@ -216,8 +216,8 @@ test('demo permissions summarize sensitive access and filter by category or perm
   await expect(names.first()).toHaveText('Streamline')
 })
 
-type NativeOptions = { denied?: boolean; fail?: boolean; noVpn?: boolean; unavailable?: boolean; payload?: unknown }
-type NativeWindow = { nativeCalls: { plugin: string; method: string; args: unknown }[]; nextRead?: 'hold' | 'fail' | 'busy'; release?: () => void }
+type NativeOptions = { denied?: boolean; fail?: boolean; failStoppingAlerts?: boolean; holdAlertStatus?: boolean; noVpn?: boolean; unavailable?: boolean; payload?: unknown }
+type NativeWindow = { nativeCalls: { plugin: string; method: string; args: unknown }[]; nextRead?: 'hold' | 'fail' | 'busy'; release?: () => void; releaseAlertStatus?: () => void; setBlockingState?: (state: unknown) => void }
 
 async function mockNative(page: Page, platform: 'android' | 'ios', options: NativeOptions = {}) {
   const snapshot = demoSnapshot(7)
@@ -225,11 +225,12 @@ async function mockNative(page: Page, platform: 'android' | 'ios', options: Nati
   snapshot.accessGranted = !options.denied
   if (options.denied) snapshot.apps.forEach(app => { app.days = [] })
   if (options.unavailable) snapshot.unavailableNetworks = ['mobile']
-  await page.addInitScript(({ platform, payload, fail, noVpn }) => {
+  await page.addInitScript(({ platform, payload, fail, failStoppingAlerts, holdAlertStatus, noVpn }) => {
     const target = window as unknown as Record<string, unknown> & NativeWindow
     target.CapacitorCustomPlatform = { name: platform }
     target.nativeCalls = []
     let blocking: unknown = { enabled: false, rules: {}, stopped: null }
+    target.setBlockingState = state => { blocking = state }
     target.Capacitor = {
       PluginHeaders: [
         { name: 'TrafficMonitor', methods: ['getSnapshot', 'getUsage', 'openUsageSettings', 'openAppSettings', 'openSpecialAccessSettings', 'savePlan',
@@ -238,8 +239,12 @@ async function mockNative(page: Page, platform: 'android' | 'ios', options: Nati
       ],
       nativePromise: async (plugin: string, method: string, args: unknown) => {
         target.nativeCalls.push({ plugin, method, args })
-        if (fail) throw new Error('Native unavailable')
-        if (method === 'savePlan' || method === 'getAlertStatus') return { notifications: true }
+        if (fail || (failStoppingAlerts && method === 'savePlan' && !(args as { notify: boolean }).notify)) throw new Error('Native unavailable')
+        if (method === 'savePlan') return { notifications: true }
+        if (method === 'getAlertStatus') {
+          if (holdAlertStatus) return new Promise(resolve => { target.releaseAlertStatus = () => resolve({ notifications: false }) })
+          return { notifications: true }
+        }
         if (method === 'getBlocking') return blocking
         if (method === 'setBlocking') {
           const wanted = args as { enabled: boolean; rules: object }
@@ -263,7 +268,8 @@ async function mockNative(page: Page, platform: 'android' | 'ios', options: Nati
         return payload
       },
     }
-  }, { platform, payload: options.payload ?? snapshot, fail: options.fail, noVpn: options.noVpn })
+  }, { platform, payload: options.payload ?? snapshot, fail: options.fail, failStoppingAlerts: options.failStoppingAlerts,
+    holdAlertStatus: options.holdAlertStatus, noVpn: options.noVpn })
 }
 
 const nextRead = (page: Page, next: NativeWindow['nextRead']) =>
@@ -572,6 +578,95 @@ test('Android plan and history are opt-in, survive a reload and can be wiped', a
   expect(await callsTo(page, 'clearLocalData')).toHaveLength(1)
 })
 
+test('history comparisons skip a missing billing cycle', async ({ page }) => {
+  await mockNative(page, 'android')
+  await page.addInitScript(() => {
+    const now = new Date()
+    const today = now.toISOString().slice(0, 10)
+    const older = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 2, 15)).toISOString().slice(0, 10)
+    const day = { partial: false, unavailable: [], apps: { 'example.demo.socialclub': [0, 100] } }
+    localStorage.setItem('xbb.history', JSON.stringify({
+      version: 1, names: { 'example.demo.socialclub': 'Social Club' },
+      days: { [today]: day, [older]: day },
+      baseline: { takenAt: now.toISOString(), unknownSpecial: [], apps: { 'example.demo.socialclub': [] } },
+    }))
+  })
+  await page.goto('/')
+  await openPlan(page)
+  await page.getByLabel('Recorded history').check()
+  await expect(panel(page, 'History').locator('tbody tr').first().locator('td').last()).toHaveText('—')
+})
+
+test('plan controls remain available after a snapshot read fails', async ({ page }) => {
+  await mockNative(page, 'android', { fail: true })
+  await page.addInitScript(() => localStorage.setItem('xbb.plan', JSON.stringify({
+    allowanceBytes: 2 * 1024 ** 3, resetDay: 1, thresholds: [75, 90, 100], excluded: [], notify: false,
+  })))
+  await page.goto('/')
+  await expect(page.getByRole('alert')).toContainText('Unable to read device data')
+  await openPlan(page)
+  await expect(panel(page, 'Data plan').getByRole('button', { name: 'Save plan' })).toBeVisible()
+  await expect(panel(page, 'Data plan').getByRole('button', { name: 'Remove plan' })).toBeVisible()
+  await expect(panel(page, 'Local data').getByRole('button', { name: 'Delete all local data' })).toBeVisible()
+})
+
+test('a late alert-status read cannot overwrite a confirmed plan save', async ({ page }) => {
+  await mockNative(page, 'android', { holdAlertStatus: true })
+  await page.goto('/')
+  await openPlan(page)
+  await page.getByLabel('Mobile allowance (GB)').fill('2')
+  await page.getByLabel(/Notify me/).check()
+  await page.getByRole('button', { name: 'Save plan' }).click()
+  await expect(page.getByText('Plan saved on this device.')).toBeVisible()
+  await page.evaluate(() => (window as unknown as NativeWindow).releaseAlertStatus?.())
+  await expect(panel(page, 'Data plan')).not.toContainText('Notifications are blocked')
+})
+
+test('failed alert shutdown keeps the saved plan available for retry', async ({ page }) => {
+  await mockNative(page, 'android', { failStoppingAlerts: true })
+  await page.addInitScript(() => localStorage.setItem('xbb.plan', JSON.stringify({
+    allowanceBytes: 2 * 1024 ** 3, resetDay: 1, thresholds: [75, 90, 100], excluded: [], notify: true,
+  })))
+  await page.goto('/')
+  await openPlan(page)
+  await page.getByRole('button', { name: 'Remove plan' }).click()
+  await expect(page.locator('.plan-message')).toContainText('Android could not stop plan alerts')
+  expect(await page.evaluate(() => localStorage.getItem('xbb.plan'))).not.toBeNull()
+  await expect(page.getByRole('button', { name: 'Remove plan' })).toBeVisible()
+})
+
+test('plan removal clears native alerts before deleting local plan data', async ({ page }) => {
+  await mockNative(page, 'android')
+  await page.addInitScript(() => localStorage.setItem('xbb.plan', JSON.stringify({
+    allowanceBytes: 2 * 1024 ** 3, resetDay: 1, thresholds: [75, 90, 100], excluded: [], notify: true,
+  })))
+  await page.goto('/')
+  await openPlan(page)
+  await page.getByRole('button', { name: 'Remove plan' }).click()
+  await expect(page.locator('.plan-message')).toContainText('Plan removed.')
+  expect(await page.evaluate(() => localStorage.getItem('xbb.plan'))).toBeNull()
+  expect(await callsTo(page, 'savePlan')).toEqual([{
+    allowanceBytes: 2 * 1024 ** 3, resetDay: 1, thresholds: [], excluded: [], notify: false,
+  }])
+})
+
+for (const platform of ['web', 'ios'] as const) {
+  test(`${platform} removes a locally saved plan without an Android bridge`, async ({ page }) => {
+    if (platform === 'ios') await mockNative(page, 'ios')
+    await page.goto('/')
+    await openPlan(page)
+    await page.getByLabel('Mobile allowance (GB)').fill('2')
+    await page.getByRole('button', { name: 'Save plan' }).click()
+    await expect(page.getByRole('button', { name: 'Remove plan' })).toBeVisible()
+    expect(await page.evaluate(() => localStorage.getItem('xbb.plan'))).not.toBeNull()
+    const callsBefore = platform === 'ios' ? await callsTo(page, 'savePlan') : []
+    await page.getByRole('button', { name: 'Remove plan' }).click()
+    await expect(page.locator('.plan-message')).toContainText('Plan removed.')
+    expect(await page.evaluate(() => localStorage.getItem('xbb.plan'))).toBeNull()
+    if (platform === 'ios') expect(await callsTo(page, 'savePlan')).toEqual(callsBefore)
+  })
+}
+
 test('damaged history is reported and never overwritten', async ({ page }) => {
   await mockNative(page, 'android')
   await page.addInitScript(() => localStorage.setItem('xbb.history', '{broken'))
@@ -589,6 +684,8 @@ test('blocking is off by default, warns about the VPN slot and confirms its stat
   const blocking = panel(page, 'App blocking')
   await expect(blocking).toContainText('Blocking is off · no app is blocked')
   await expect(blocking).toContainText('Turning this on disconnects any other VPN')
+  await expect(blocking).toContainText('Rules follow Android’s default network')
+  await expect(blocking).toContainText('They do not enforce separate rules for sockets bound to another simultaneous network')
   const turnOn = page.getByRole('button', { name: 'Turn on blocking' })
   await expect(turnOn).toBeDisabled()
   await blocking.getByText('Apps to block (0)').click()
@@ -598,6 +695,36 @@ test('blocking is off by default, warns about the VPN slot and confirms its stat
   expect((await callsTo(page, 'setBlocking')).at(-1)).toEqual({ enabled: true, rules: { 'example.demo.mail': ['roaming'] } })
   await page.getByRole('button', { name: 'Turn off blocking' }).click()
   await expect(blocking).toContainText('Blocking is off')
+})
+
+test('blocking status refreshes while visible and on return from the background', async ({ page }) => {
+  await mockNative(page, 'android')
+  await page.clock.install()
+  await page.goto('/')
+  await openPlan(page)
+  const blocking = panel(page, 'App blocking')
+  await expect(blocking).toContainText('Blocking is off')
+  await page.evaluate(() => (window as unknown as NativeWindow).setBlockingState?.({
+    enabled: true, rules: { 'example.demo.mail': ['wifi'] }, stopped: null,
+  }))
+  await page.clock.runFor(5_000)
+  await expect(blocking).toContainText('Blocking is on')
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+    ;(window as unknown as NativeWindow).setBlockingState?.({ enabled: false, rules: {}, stopped: 'revoked' })
+  })
+  const before = (await callsTo(page, 'getBlocking')).length
+  await page.clock.runFor(10_000)
+  expect((await callsTo(page, 'getBlocking')).length).toBe(before)
+  await expect(blocking).toContainText('Blocking is on')
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await expect(blocking).toContainText('Blocking is off')
+  await expect(blocking).toContainText('All apps are online.')
 })
 
 test('blocking that Android refuses is shown as off', async ({ page }) => {

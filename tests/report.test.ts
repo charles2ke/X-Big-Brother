@@ -46,4 +46,36 @@ test('history exports name missing and partly recorded days', () => {
   assert.equal(report.rows.length, 29 * 6)
   assert.ok(report.caveats.some(caveat => caveat.startsWith('1 day in this range was never recorded')))
   assert.ok(report.caveats.includes('Partly recorded days: 2026-03-20.'))
+  assert.equal(report.coverage.find(day => day.date === '2026-03-20')?.wifi, 'recorded')
+  assert.deepEqual(report.missingRanges, [{ from: '2026-03-10', to: '2026-03-10' }])
+  assert.match(toCsv(report), /# Missing range: 2026-03-10 to 2026-03-10/)
+})
+
+test('unavailable day without app rows still exports coverage and unknown totals', () => {
+  const history = newHistory(demoSnapshot(7, now))
+  history.days['2026-03-18'] = { partial: false, unavailable: ['mobile'], apps: {} }
+  const report = historyReport(history, false, now)
+  const coverage = report.coverage.find(day => day.date === '2026-03-18')
+  assert.deepEqual(coverage, { date: '2026-03-18', wifi: 'recorded', mobile: 'unknown' })
+  assert.equal(report.rows.some(row => row.date === '2026-03-18'), false)
+  assert.match(toCsv(report), /# Coverage 2026-03-18: wifi=recorded; mobile=unknown/)
+  assert.equal(JSON.parse(toJson(report)).coverage.find((day: { date: string }) => day.date === '2026-03-18').mobile, 'unknown')
+  assert.equal(reportTotals(report)[0].mobile, null)
+})
+
+test('history coverage is bounded to retained date range', () => {
+  const history = {
+    version: 1 as const,
+    names: {},
+    baseline: { takenAt: '2026-03-20T12:00:00Z', unknownSpecial: [], apps: {} },
+    days: {
+      '0001-01-01': { partial: false, unavailable: [], apps: {} },
+      '9999-12-31': { partial: false, unavailable: [], apps: {} },
+    },
+  }
+  const report = historyReport(history, false, now)
+  assert.equal(report.coverage.length, 2)
+  assert.equal(report.missingRanges.length, 1)
+  assert.equal(report.missingRanges[0].from, '0001-01-02')
+  assert.equal(report.missingRanges[0].to, '9999-12-30')
 })

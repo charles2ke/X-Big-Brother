@@ -1,4 +1,4 @@
-/** Networks an app is blocked on. Roaming applies to mobile data while Android reports roaming. */
+/** Default-network kinds an app is blocked on, not per-app transport routes. Roaming applies to mobile data while Android reports roaming. */
 export type BlockKind = 'wifi' | 'mobile' | 'roaming'
 export type BlockRules = Record<string, BlockKind[]>
 export const blockKinds: readonly [BlockKind, string][] = [['wifi', 'Wi-Fi'], ['mobile', 'Mobile'], ['roaming', 'Roaming only']]

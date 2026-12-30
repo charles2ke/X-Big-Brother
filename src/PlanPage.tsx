@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { blockKinds, noBlocking, parseBlocking, toggleRule } from './blocking'
@@ -20,6 +20,7 @@ import type { AppUsage, Period, Snapshot } from './traffic'
 export interface StoredHistory { history: History | null; damaged: boolean; failed: boolean }
 
 const DAY = 86_400_000
+const BLOCKING_POLL_MS = 5_000
 const OWN_PACKAGE = 'ke.charles.xbigbrother'
 const demoPlan: Plan = { allowanceBytes: 2 * GIGABYTE, resetDay: 1, thresholds: [75, 90, 100], excluded: ['example.demo.music'], notify: false }
 const localDate = (date: Date) => date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
@@ -113,6 +114,10 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
   const [message, setMessage] = useState<{ text: string; failed: boolean } | null>(null)
   const [confirming, setConfirming] = useState<'history' | 'all' | null>(null)
   const [planVersion, setPlanVersion] = useState(0)
+  const alertStatusRequest = useRef(0)
+  const blockingStatusRequest = useRef(0)
+  const alertMutations = useRef(0)
+  const blockingMutations = useRef(0)
   const native = !demo && platform === 'android'
   const history = demo ? sample : stored.history
   const say = (text: string, failed = false) => setMessage({ text, failed })
@@ -145,17 +150,30 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
   useEffect(() => {
     if (!native) return
     let cancelled = false
+    let blockingReadPending = false
+    const readBlocking = () => {
+      if (!document.hidden && !blockingReadPending && blockingMutations.current === 0) {
+        blockingReadPending = true
+        const request = ++blockingStatusRequest.current
+        TrafficMonitor.getBlocking().then(value => { const state = parseBlocking(value); if (!cancelled && request === blockingStatusRequest.current) setBlocking(state) })
+          .catch(() => { if (!cancelled && request === blockingStatusRequest.current) setBlocking(null) })
+          .finally(() => { blockingReadPending = false })
+      }
+    }
     const readStatus = () => {
       if (document.hidden) return
-      TrafficMonitor.getBlocking().then(value => { const state = parseBlocking(value); if (!cancelled) setBlocking(state) })
-        .catch(() => { if (!cancelled) setBlocking(null) })
-      TrafficMonitor.getAlertStatus().then(value => { if (!cancelled) setNotifications(value.notifications) })
-        .catch(() => { if (!cancelled) setNotifications(false) })
+      readBlocking()
+      if (alertMutations.current === 0) {
+        const request = ++alertStatusRequest.current
+        TrafficMonitor.getAlertStatus().then(value => { if (!cancelled && request === alertStatusRequest.current) setNotifications(value.notifications) })
+          .catch(() => { if (!cancelled && request === alertStatusRequest.current) setNotifications(false) })
+      }
     }
     readStatus()
+    const timer = window.setInterval(readBlocking, BLOCKING_POLL_MS)
     // Another VPN or Android Settings can change both while the app is in the background.
     document.addEventListener('visibilitychange', readStatus)
-    return () => { cancelled = true; document.removeEventListener('visibilitychange', readStatus) }
+    return () => { cancelled = true; window.clearInterval(timer); document.removeEventListener('visibilitychange', readStatus) }
   }, [native, generatedAt])
 
   // The print view must be on the page before Android or the browser lays it out.
@@ -173,38 +191,44 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
   const spikes = useMemo(() => current && snapshot ? backgroundSpikes(snapshot.apps, current.prior, current.recent) : null, [current, snapshot])
   const periods = useMemo(() => history ? historyPeriods(history, resetDay ?? 1) : [], [history, resetDay])
 
-  if (!snapshot) {
-    return <section className="panel"><div className="empty-apps"><strong>{reading ? 'Reading device data…' : 'No device data to plan with'}</strong>
-      <p>{reading ? 'Your plan and history appear once Android responds.' : platform === 'android' ? 'Refresh once device data can be read.' : 'Plans, history, export and blocking need the Android app. Explore the demo to preview them with sample data.'}</p></div></section>
-  }
-
-  const { apps } = snapshot
+  const apps = snapshot?.apps ?? []
   const updateHistory = (next: History) => {
     if (demo) { setSample(next); return true }
     const saved = saveHistory(next)
     onStored({ history: next, damaged: false, failed: !saved })
     return saved
   }
-  const used = plan && current?.cycle ? planBytes(apps, current.cycle, plan) : null
+  const used = plan && snapshot && current?.cycle ? planBytes(apps, current.cycle, plan) : null
   const reached = plan && used !== null ? reachedThreshold(used, plan) : null
   const share = plan && used !== null ? used / plan.allowanceBytes * 100 : 0
-  const cycle = plan && currentCycle(new Date(snapshot.generatedAt), plan.resetDay)
+  const cycle = plan && snapshot ? currentCycle(new Date(snapshot.generatedAt), plan.resetDay) : null
 
   const storePlan = async (next: Plan) => {
     if (demo) { setPlan(next); say('Sample plan updated. Nothing was stored.'); return }
     if (!savePlan(next)) { say('The plan could not be stored on this device.', true); return }
     setPlan(next)
+    const request = ++alertStatusRequest.current
+    alertMutations.current++
     try {
       const status = await TrafficMonitor.savePlan(next)
-      setNotifications(status.notifications)
+      if (request === alertStatusRequest.current) setNotifications(status.notifications)
       say('Plan saved on this device.')
     } catch { say('The plan was saved, but Android could not schedule alerts.', true) }
+    finally { alertMutations.current-- }
   }
   const removePlan = async () => {
     if (!demo) {
+      if (native) {
+        // Remove alerts natively before deleting the retryable local plan.
+        const request = ++alertStatusRequest.current
+        alertMutations.current++
+        try {
+          const status = await TrafficMonitor.savePlan({ ...plan!, thresholds: [], notify: false })
+          if (request === alertStatusRequest.current) setNotifications(status.notifications)
+        } catch { say('Android could not stop plan alerts. Try again.', true); return }
+        finally { alertMutations.current-- }
+      }
       removeStored('plan')
-      // An empty threshold list with notifications off stops the background check.
-      try { await TrafficMonitor.savePlan({ ...plan!, thresholds: [], notify: false }) } catch { say('Android could not stop plan alerts. Try again.', true); return }
     }
     setPlan(null)
     setPlanVersion(version => version + 1)
@@ -233,21 +257,28 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
   }
   const applyBlocking = async (next: BlockingState) => {
     if (demo) { setBlocking({ ...next, enabled: false }); return }
+    const request = ++blockingStatusRequest.current
+    blockingMutations.current++
     setBlockingBusy(true)
     try {
       const enabled = next.enabled && Object.keys(next.rules).length > 0
       const state = parseBlocking(await TrafficMonitor.setBlocking({ enabled, rules: next.rules }))
-      setBlocking(state)
+      if (request === blockingStatusRequest.current) setBlocking(state)
       if (enabled && !state.enabled) say('Blocking did not start. No app is blocked.', true)
     } catch {
       // Ask again, so the page never claims a state Android did not confirm.
-      try { setBlocking(parseBlocking(await TrafficMonitor.getBlocking())) } catch { setBlocking(null) }
+      try {
+        const state = parseBlocking(await TrafficMonitor.getBlocking())
+        if (request === blockingStatusRequest.current) setBlocking(state)
+      } catch { if (request === blockingStatusRequest.current) setBlocking(null) }
       say('Android could not change blocking.', true)
-    } finally { setBlockingBusy(false) }
+    } finally { blockingMutations.current--; setBlockingBusy(false) }
   }
-  const makeReport = () => source === 'history' && history ? historyReport(history, demo) : snapshotReport(snapshot, period, demo)
+  const makeReport = () => source === 'history' && history ? historyReport(history, demo)
+    : snapshot ? snapshotReport(snapshot, period, demo) : null
   const exportFile = async (format: 'csv' | 'json') => {
     const report = makeReport()
+    if (!report) return
     const filename = `x-big-brother-${report.source}-${report.from}-to-${report.to}.${format}`
     const content = format === 'csv' ? toCsv(report) : toJson(report)
     const mimeType = format === 'csv' ? 'text/csv' : 'application/json'
@@ -264,12 +295,14 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
 
   const ruleCount = blocking ? Object.keys(blocking.rules).filter(name => apps.some(app => app.packages.includes(name))).length : 0
   return <>
+    {!snapshot && <section className="panel"><div className="empty-apps"><strong>{reading ? 'Reading device data…' : 'No device data to plan with'}</strong>
+      <p>{reading ? 'Your plan and history appear once Android responds.' : platform === 'android' ? 'Refresh once device data can be read. You can still manage saved plan and history data below.' : 'Plans, history, export and blocking need the Android app. Explore the demo to preview them with sample data.'}</p></div></section>}
     <p className={message?.failed ? 'plan-message failed' : 'plan-message'} role="status">{message?.text}</p>
 
     <Panel title="Data plan" detail="Mobile traffic of visible apps since your last reset, compared with your allowance.">
       {plan && cycle && <div className="plan-usage">
-        <strong>{!access ? 'Usage access needed' : used !== null ? `${bytesLabel(used)} of ${bytesLabel(plan.allowanceBytes)}` : current ? 'Mobile usage unknown' : readFailed === readKey ? 'Usage could not be read' : 'Reading usage…'}</strong>
-        <span className="muted">{localDate(cycle.start)} – next reset {localDate(cycle.end)}, device time</span>
+        <strong>{!snapshot ? 'Device data unavailable' : !access ? 'Usage access needed' : used !== null ? `${bytesLabel(used)} of ${bytesLabel(plan.allowanceBytes)}` : current ? 'Mobile usage unknown' : readFailed === readKey ? 'Usage could not be read' : 'Reading usage…'}</strong>
+        {cycle && <span className="muted">{localDate(cycle.start)} – next reset {localDate(cycle.end)}, device time</span>}
         {used !== null && <>
           <div className={reached === null ? 'meter' : 'meter warn'} role="img" aria-label={`${Math.round(share)}% of allowance used`}><i style={{ width: `${Math.min(100, share)}%` }} /></div>
           <p className={reached === null ? 'muted' : 'warning'}>{Math.round(share)}% used{reached !== null && ` · passed your ${reached}% warning`}. Estimate for visible apps only; your carrier’s count can be higher.</p></>}
@@ -279,7 +312,8 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
     </Panel>
 
     <Panel title="What changed" detail="New apps and access since your last review, and background traffic over the last 7 days against the 7 before.">
-      {!changes ? <p className="muted">Turn on history to compare apps and access over time.</p> : <>
+      {!snapshot ? <p className="muted">Device data is unavailable, so app and access changes cannot be compared.</p>
+        : !changes ? <p className="muted">Turn on history to compare apps and access over time.</p> : <>
         <p className="muted">Compared with {new Date(history!.baseline.takenAt).toLocaleString()}</p>
         {changes.newApps.length === 0 && changes.newGrants.length === 0 && <p>No new apps or sensitive access.</p>}
         <ul className="changes">
@@ -287,11 +321,13 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
           {changes.newGrants.map(({ app, labels }) => <li key={app.id}><span className="badge category">New access</span> {app.name}: {labels.join(', ')}</li>)}
         </ul>
         {(changes.newApps.length > 0 || changes.newGrants.length > 0) && <button className="secondary" onClick={() => {
+          if (!snapshot) return
           const saved = updateHistory({ ...history!, baseline: takeBaseline(snapshot) })
           say(saved ? 'Changes marked as reviewed.' : 'The review could not be stored.', !saved)
         }}>Mark as reviewed</button>}
       </>}
-      {!access ? <p className="muted">Background traffic needs usage access.</p> : !current ? <p className="muted">{readFailed === readKey ? 'Background traffic could not be compared. Refresh to retry.' : 'Comparing background traffic…'}</p>
+      {!snapshot ? <p className="muted">Device data is unavailable, so background traffic cannot be compared.</p>
+        : !access ? <p className="muted">Background traffic needs usage access.</p> : !current ? <p className="muted">{readFailed === readKey ? 'Background traffic could not be compared. Refresh to retry.' : 'Comparing background traffic…'}</p>
         : spikes === null ? <p className="muted">Background traffic could not be compared: network statistics were unavailable.</p>
           : spikes.length === 0 ? <p>No app at least doubled its background traffic by 50 MB or more.</p>
             : <ul className="changes">{spikes.map(({ app, before, after }) => <li key={app.id}><span className="badge category">Background spike</span> {app.name}: {bytesLabel(before)} → {bytesLabel(after)}</li>)}</ul>}
@@ -300,14 +336,19 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
     <Panel title="History" detail="Android keeps limited history. Turn this on to keep daily totals on this device for up to 400 days.">
       {!demo && stored.damaged ? <p className="warning">Stored history is damaged and cannot be read. Delete it to start again.</p>
         : !history ? <><p className="muted">Off. Saves app names, packages, daily totals and access flags in this app’s private storage. It records only when you open the app, so open it at least every 30 days.</p>
-          <button className="primary" disabled={!access} onClick={() => {
-            const saved = updateHistory(newHistory(snapshot))
+          <button className="primary" disabled={!snapshot || !access} onClick={() => {
+            if (!snapshot) return
+            const saved = updateHistory(newHistory(snapshot, period))
             say(saved ? 'History is on.' : 'History could not be stored.', !saved)
           }}>Turn on history</button></>
           : <>
             {!demo && stored.failed && <p className="warning">The latest data could not be stored. Device storage may be full.</p>}
             <div className="table-scroll"><table><caption>Totals by {plan ? 'billing cycle' : 'month'}, UTC days</caption><thead><tr><th>Period</th><th>Days recorded</th><th>Wi-Fi</th><th>Mobile</th><th>Mobile vs previous</th></tr></thead>
-              <tbody>{periods.map((entry, index) => <tr key={entry.start}><th>{entry.start} – {entry.end}</th><td>{entry.recorded} of {entry.length}</td><td>{known(entry.wifi)}</td><td>{known(entry.mobile)}</td><td>{comparison(entry, periods[index + 1])}</td></tr>)}</tbody></table></div>
+              <tbody>{periods.map((entry, index) => {
+                const previous = periods[index + 1]
+                const consecutive = previous && Date.parse(`${entry.start}T00:00:00Z`) - Date.parse(`${previous.end}T00:00:00Z`) === DAY
+                return <tr key={entry.start}><th>{entry.start} – {entry.end}</th><td>{entry.recorded} of {entry.length}</td><td>{known(entry.wifi)}</td><td>{known(entry.mobile)}</td><td>{comparison(entry, consecutive ? previous : undefined)}</td></tr>
+              })}</tbody></table></div>
             <p className="muted">Estimates for visible apps, including excluded ones. Days without records are missing, not zero. UTC days can differ from your local billing days.</p></>}
       {(history || (!demo && stored.damaged)) && (confirming === 'history'
         ? <div className="actions"><button className="danger" onClick={deleteHistory}>Delete history permanently</button><button className="secondary" onClick={() => setConfirming(null)}>Cancel</button></div>
@@ -320,15 +361,18 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
         <label><input type="radio" name="source" checked={source === 'snapshot'} onChange={() => setSource('snapshot')} />Last {period} days, daily</label>
         <label><input type="radio" name="source" checked={source === 'history'} disabled={!history} onChange={() => setSource('history')} />Recorded history{!history && ' (off)'}</label></fieldset>
       <div className="actions">
-        <button className="secondary" disabled={!access && source === 'snapshot'} onClick={() => void exportFile('csv')}>Export CSV</button>
-        <button className="secondary" disabled={!access && source === 'snapshot'} onClick={() => void exportFile('json')}>Export JSON</button>
-        <button className="secondary" disabled={!access && source === 'snapshot'} onClick={() => setPrinting(makeReport())}>Print summary</button>
+        <button className="secondary" disabled={source === 'snapshot' && (!snapshot || !access)} onClick={() => void exportFile('csv')}>Export CSV</button>
+        <button className="secondary" disabled={source === 'snapshot' && (!snapshot || !access)} onClick={() => void exportFile('json')}>Export JSON</button>
+        <button className="secondary" disabled={source === 'snapshot' && (!snapshot || !access)} onClick={() => {
+          const report = makeReport()
+          if (report) setPrinting(report)
+        }}>Print summary</button>
       </div>
       <p className="muted">Reports list your installed apps. Apps you share them with can read that.</p>
     </Panel>
 
     <Panel title="App blocking" detail="Optional and off by default. Blocks chosen apps with a VPN that stays on this device.">
-      <div className="notice"><div><strong>Uses Android’s only VPN slot</strong><p>Turning this on disconnects any other VPN, and starting another VPN stops blocking. Blocked traffic is discarded unread; other apps are not routed through it. If blocking stops for any reason, all apps are online again.</p></div></div>
+      <div className="notice"><div><strong>Uses Android’s only VPN slot</strong><p>Turning this on disconnects any other VPN, and starting another VPN stops blocking. Rules follow Android’s default network (Wi-Fi, mobile data, or mobile data while roaming), not each app’s selected transport. They do not enforce separate rules for sockets bound to another simultaneous network. Blocked traffic is discarded unread; other apps are not routed through it. If blocking stops for any reason, all apps are online again.</p></div></div>
       {!blocking ? <p className="warning">Blocking status is unavailable. Check Android’s VPN settings.</p> : <>
         <p role="status"><strong>{blocking.enabled ? 'Blocking is on' : 'Blocking is off'}</strong>{!blocking.enabled && ' · no app is blocked'}</p>
         {!blocking.enabled && blocking.stopped && <p className="warning">{blocking.stopped === 'revoked' ? 'Blocking stopped because another VPN took over or its VPN permission was removed.' : 'Blocking stopped because Android could not start it.'} All apps are online.</p>}

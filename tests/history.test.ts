@@ -21,11 +21,39 @@ test('history grows beyond 30 days, reports gaps, and survives storage', () => {
   assert.equal(Object.keys(recordSnapshot(start, demoSnapshot(7, later(500)), 7).days).length, 7)
 })
 
+test('history initialization uses the snapshot period', () => {
+  assert.equal(Object.keys(newHistory(demoSnapshot(7, now), 7).days).length, 7)
+})
+
 test('failed reads never replace recorded traffic', () => {
   const start = newHistory(demoSnapshot(30, now))
   assert.equal(recordSnapshot(start, { ...demoSnapshot(7, now), accessGranted: false }, 7), start)
   const partial = recordSnapshot(start, { ...demoSnapshot(7, now), unavailableNetworks: ['mobile'] }, 7)
   assert.deepEqual(partial.days, start.days)
+})
+
+test('equal-length unavailable-network swaps never replace readable traffic', () => {
+  const snapshot = demoSnapshot(30, now)
+  const mobileUnavailable = newHistory({ ...snapshot, unavailableNetworks: ['mobile'] })
+  const wifiUnavailable = recordSnapshot(mobileUnavailable, {
+    ...snapshot,
+    unavailableNetworks: ['wifi'],
+  }, 30)
+  assert.deepEqual(wifiUnavailable.days, mobileUnavailable.days)
+})
+
+test('retained uninstalled-app records keep unknown availability across full reads', () => {
+  const snapshot = demoSnapshot(30, now)
+  const start = newHistory({ ...snapshot, unavailableNetworks: ['mobile'] })
+  const removed = snapshot.apps[0].packages
+  const later = recordSnapshot(start, {
+    ...snapshot,
+    unavailableNetworks: [],
+    apps: snapshot.apps.filter(app => !app.packages.some(name => removed.includes(name))),
+  }, 30)
+  for (const date of Object.keys(later.days)) {
+    assert.deepEqual(later.days[date].unavailable, ['mobile'])
+  }
 })
 
 test('uninstalled apps keep their history and reinstalled ones are not counted twice', () => {

@@ -41,8 +41,8 @@ export function takeBaseline(snapshot: Snapshot): Baseline {
   }
 }
 
-export const newHistory = (snapshot: Snapshot): History =>
-  recordSnapshot({ version: 1, names: {}, days: {}, baseline: takeBaseline(snapshot) }, snapshot, 30)
+export const newHistory = (snapshot: Snapshot, period: 7 | 30 = 30): History =>
+  recordSnapshot({ version: 1, names: {}, days: {}, baseline: takeBaseline(snapshot) }, snapshot, period)
 
 /** Whether any of the 30 days Android was asked for is missing or was only partly read. */
 export function hasGaps(history: History, now = new Date()): boolean {
@@ -62,13 +62,17 @@ export function recordSnapshot(history: History, snapshot: Snapshot, period: 7 |
   const replaced = new Set<string>()
   for (const date of dates) {
     const old = days[date]
-    if (old && snapshot.unavailableNetworks.length > old.unavailable.length) continue
+    // A newly unavailable network must not replace previously readable traffic.
+    if (old && snapshot.unavailableNetworks.some(kind => !old.unavailable.includes(kind))) continue
     replaced.add(date)
+    const retained = Object.fromEntries(Object.entries(old?.apps ?? {}).filter(([key]) => removed(key)))
     days[date] = {
       partial: date === today,
-      unavailable: [...snapshot.unavailableNetworks],
+      unavailable: Object.keys(retained).length > 0
+        ? [...new Set([...(old?.unavailable ?? []), ...snapshot.unavailableNetworks])]
+        : [...snapshot.unavailableNetworks],
       // Android drops uninstalled apps from its inventory; keep what was recorded for them.
-      apps: Object.fromEntries(Object.entries(old?.apps ?? {}).filter(([key]) => removed(key))),
+      apps: retained,
     }
   }
   for (const app of snapshot.apps) {
