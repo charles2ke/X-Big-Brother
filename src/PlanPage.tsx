@@ -234,7 +234,12 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
         } catch { say('Android could not stop plan alerts. Try again.', true); return }
         finally { alertMutations.current-- }
       }
-      removeStored('plan')
+      if (!removeStored('plan').plan) {
+        say(native
+          ? 'Android alerts are off, but the saved plan could not be removed from this device. Try again.'
+          : 'The plan could not be removed from this device. Try again.', true)
+        return
+      }
     }
     setPlan(null)
     setPlanVersion(version => version + 1)
@@ -242,23 +247,46 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
   }
   const deleteHistory = () => {
     if (demo) setSample(null)
-    else { removeStored('history'); onStored({ history: null, damaged: false, failed: false }) }
+    else {
+      if (!removeStored('history').history) { say('History could not be deleted from this device. Try again.', true); return }
+      onStored({ history: null, damaged: false, failed: false })
+    }
     if (source === 'history') setSource('snapshot')
     setConfirming(null)
     say('History deleted from this device.')
   }
   const deleteAll = async () => {
-    setConfirming(null)
     if (!demo) {
+      let nativeCleared = false
       if (native) {
-        try { await TrafficMonitor.clearLocalData() } catch { say('Android could not delete everything. Try again, or clear this app’s storage in Settings.', true); return }
+        try {
+          await TrafficMonitor.clearLocalData()
+          nativeCleared = true
+          ++blockingStatusRequest.current
+          setBlocking(noBlocking)
+        } catch { say('Android could not delete everything. Try again, or clear this app’s storage in Settings.', true); return }
       }
-      removeStored('all')
-      onStored({ history: null, damaged: false, failed: false })
+      const removed = removeStored('all')
+      if (removed.history) {
+        onStored({ history: null, damaged: false, failed: false })
+        if (source === 'history') setSource('snapshot')
+      }
+      if (removed.plan) {
+        setPlan(null)
+        setPlanVersion(version => version + 1)
+      }
+      if (!removed.history || !removed.plan) {
+        const remaining = [!removed.plan && 'plan', !removed.history && 'history'].filter(Boolean).join(' and ')
+        say(`${nativeCleared ? 'Android alerts and blocking are off. ' : ''}Could not confirm deletion of ${remaining}. Try again.`, true)
+        return
+      }
     }
+    setConfirming(null)
     setSample(null)
-    setPlan(null)
-    setPlanVersion(version => version + 1)
+    if (demo) {
+      setPlan(null)
+      setPlanVersion(version => version + 1)
+    }
     setBlocking(noBlocking)
     setSource('snapshot')
     say('All local data deleted. Alerts and blocking are off.')

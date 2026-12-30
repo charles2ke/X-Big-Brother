@@ -218,7 +218,7 @@ test('demo permissions summarize sensitive access and filter by category or perm
 })
 
 type NativeOptions = { denied?: boolean; fail?: boolean; failStoppingAlerts?: boolean; holdAlertStatus?: boolean; noVpn?: boolean; unavailable?: boolean; unavailableUsage?: boolean; payload?: unknown }
-type NativeWindow = { nativeCalls: { plugin: string; method: string; args: unknown }[]; nextRead?: 'hold' | 'fail' | 'busy'; release?: () => void; releaseAlertStatus?: () => void; setBlockingState?: (state: unknown) => void }
+type NativeWindow = { nativeCalls: { plugin: string; method: string; args: unknown }[]; nextRead?: 'hold' | 'fail' | 'busy'; release?: () => void; releaseAlertStatus?: () => void; setBlockingState?: (state: unknown) => void; allowPlanRemoval?: () => void; allowHistoryRemoval?: () => void }
 
 async function mockNative(page: Page, platform: 'android' | 'ios', options: NativeOptions = {}) {
   const snapshot = demoSnapshot(7)
@@ -700,6 +700,57 @@ test('plan removal clears native alerts before deleting local plan data', async 
   }])
 })
 
+test('plan removal reports stopped Android alerts when local deletion fails', async ({ page }) => {
+  await mockNative(page, 'android')
+  await page.addInitScript(() => {
+    localStorage.setItem('xbb.plan', JSON.stringify({
+      allowanceBytes: 2 * 1024 ** 3, resetDay: 1, thresholds: [75, 90, 100], excluded: [], notify: true,
+    }))
+    const removeItem = Storage.prototype.removeItem
+    Storage.prototype.removeItem = function (key) {
+      if (key === 'xbb.plan') throw new DOMException('Storage is unavailable', 'SecurityError')
+      removeItem.call(this, key)
+    }
+  })
+  await page.goto('/')
+  await openPlan(page)
+  await page.getByRole('button', { name: 'Remove plan' }).click()
+  await expect(page.locator('.plan-message')).toContainText('Android alerts are off')
+  await expect(page.locator('.plan-message')).toContainText('saved plan could not be removed')
+  expect(await page.evaluate(() => localStorage.getItem('xbb.plan'))).not.toBeNull()
+  expect(await callsTo(page, 'savePlan')).toEqual([{
+    allowanceBytes: 2 * 1024 ** 3, resetDay: 1, thresholds: [], excluded: [], notify: false,
+  }])
+  await expect(page.getByRole('button', { name: 'Remove plan' })).toBeVisible()
+})
+
+test('history-only deletion remains retryable after a storage failure', async ({ page }) => {
+  await mockNative(page, 'android')
+  await page.addInitScript(() => {
+    const target = window as unknown as NativeWindow
+    let failHistoryRemoval = true
+    target.allowHistoryRemoval = () => { failHistoryRemoval = false }
+    localStorage.setItem('xbb.history', '{damaged')
+    const removeItem = Storage.prototype.removeItem
+    Storage.prototype.removeItem = function (key) {
+      if (key === 'xbb.history' && failHistoryRemoval) throw new DOMException('Storage is unavailable', 'SecurityError')
+      removeItem.call(this, key)
+    }
+  })
+  await page.goto('/')
+  await openPlan(page)
+  await page.getByRole('button', { name: 'Turn off and delete history' }).click()
+  await page.getByRole('button', { name: 'Delete history permanently' }).click()
+  await expect(page.locator('.plan-message')).toContainText('History could not be deleted')
+  expect(await page.evaluate(() => localStorage.getItem('xbb.history'))).toBe('{damaged')
+  await expect(page.getByRole('button', { name: 'Delete history permanently' })).toBeVisible()
+
+  await page.evaluate(() => (window as unknown as NativeWindow).allowHistoryRemoval?.())
+  await page.getByRole('button', { name: 'Delete history permanently' }).click()
+  await expect(page.locator('.plan-message')).toContainText('History deleted from this device.')
+  expect(await page.evaluate(() => localStorage.getItem('xbb.history'))).toBeNull()
+})
+
 for (const platform of ['web', 'ios'] as const) {
   test(`${platform} saves and removes a locally saved plan without an Android bridge`, async ({ page }) => {
     if (platform === 'ios') await mockNative(page, 'ios')
@@ -736,6 +787,39 @@ for (const platform of ['web', 'ios'] as const) {
     if (platform === 'ios') expect(await callsTo(page, 'clearLocalData')).toEqual([])
   })
 }
+
+test('delete-all reflects partial removal and can be retried', async ({ page }) => {
+  await mockNative(page, 'android')
+  await page.addInitScript(() => {
+    const target = window as unknown as NativeWindow
+    target.setBlockingState?.({ enabled: true, rules: { 'example.demo.socialclub': ['wifi'] }, stopped: null })
+    let failPlanRemoval = true
+    target.allowPlanRemoval = () => { failPlanRemoval = false }
+    localStorage.setItem('xbb.history', 'history-data')
+    localStorage.setItem('xbb.plan', JSON.stringify({
+      allowanceBytes: 2 * 1024 ** 3, resetDay: 1, thresholds: [75, 90, 100], excluded: [], notify: true,
+    }))
+    const removeItem = Storage.prototype.removeItem
+    Storage.prototype.removeItem = function (key) {
+      if (key === 'xbb.plan' && failPlanRemoval) throw new DOMException('Storage is unavailable', 'SecurityError')
+      removeItem.call(this, key)
+    }
+  })
+  await page.goto('/')
+  await openPlan(page)
+  await expect(page.getByText('Blocking is on', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Delete all local data' }).click()
+  await page.getByRole('button', { name: 'Delete everything permanently' }).click()
+  await expect(page.locator('.plan-message')).toContainText('Android alerts and blocking are off')
+  await expect(page.locator('.plan-message')).toContainText('Could not confirm deletion of plan')
+  expect(await page.evaluate(() => [localStorage.getItem('xbb.history'), localStorage.getItem('xbb.plan')?.length])).toEqual([null, expect.any(Number)])
+  await expect(page.getByText('Blocking is off', { exact: true })).toBeVisible()
+
+  await page.evaluate(() => (window as unknown as NativeWindow).allowPlanRemoval?.())
+  await page.getByRole('button', { name: 'Delete everything permanently' }).click()
+  await expect(page.locator('.plan-message')).toContainText('All local data deleted.')
+  expect(await page.evaluate(() => [localStorage.getItem('xbb.history'), localStorage.getItem('xbb.plan')])).toEqual([null, null])
+})
 
 test('background spikes disclose incomplete network availability', async ({ page }) => {
   await mockNative(page, 'android', { unavailableUsage: true })

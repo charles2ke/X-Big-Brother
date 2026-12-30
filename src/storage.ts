@@ -24,7 +24,13 @@ export function loadHistory(): { history: History | null; damaged: boolean } {
 export const saveHistory = (history: History) => write(HISTORY, history)
 export const loadPlan = () => parsePlan(read(PLAN))
 export const savePlan = (plan: Plan) => write(PLAN, plan)
-export function removeStored(what: 'history' | 'plan' | 'all') {
-  if (what !== 'plan') localStorage.removeItem(HISTORY)
-  if (what !== 'history') localStorage.removeItem(PLAN)
+export function removeStored(what: 'history' | 'plan' | 'all'): { history?: boolean; plan?: boolean } {
+  const result: { history?: boolean; plan?: boolean } = {}
+  if (what !== 'plan') {
+    try { localStorage.removeItem(HISTORY); result.history = true } catch { result.history = false }
+  }
+  if (what !== 'history') {
+    try { localStorage.removeItem(PLAN); result.plan = true } catch { result.plan = false }
+  }
+  return result
 }
