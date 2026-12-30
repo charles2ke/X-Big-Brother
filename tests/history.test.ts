@@ -25,6 +25,18 @@ test('history initialization uses the snapshot period', () => {
   assert.equal(Object.keys(newHistory(demoSnapshot(7, now), 7).days).length, 7)
 })
 
+test('a retained app keeps a partial day incomplete after the refresh moves forward', () => {
+  const snapshot = demoSnapshot(7, now)
+  const initial = newHistory(snapshot, 7)
+  const removed = snapshot.apps[0]
+  const refreshed = recordSnapshot(initial, {
+    ...demoSnapshot(7, later(1)),
+    apps: demoSnapshot(7, later(1)).apps.filter(app => !app.packages.some(name => removed.packages.includes(name))),
+  }, 7)
+  assert.equal(refreshed.days['2026-03-20'].partial, true)
+  assert.equal(historyPeriods(refreshed, 1, later(1)).find(period => period.start === '2026-03-01')?.completeRecorded, 6)
+})
+
 test('failed reads never replace recorded traffic', () => {
   const start = newHistory(demoSnapshot(30, now))
   assert.equal(recordSnapshot(start, { ...demoSnapshot(7, now), accessGranted: false }, 7), start)
@@ -74,6 +86,17 @@ test('billing cycles state coverage and unknown networks', () => {
   assert.ok(periods[0].wifi! > 0)
 })
 
+test('billing cycle comparisons expose complete and partial day totals', () => {
+  const snapshot = demoSnapshot(7, now)
+  const history = newHistory(snapshot, 7)
+  const [period] = historyPeriods(history, 1, now)
+  assert.equal(period.recorded, 7)
+  assert.equal(period.completeRecorded, 6)
+  assert.equal(period.partial, 1)
+  assert.equal(period.completeMobile, Object.values(snapshot.apps).reduce((sum, app) =>
+    sum + app.days.filter(day => day.date !== '2026-03-20').reduce((total, day) => total + day.mobile, 0), 0))
+})
+
 test('damaged history is rejected', () => {
   const good = newHistory(demoSnapshot(7, now))
   const cases = ['{', 'null', JSON.stringify({ ...good, version: 2 }), JSON.stringify({ ...good, days: { nope: good.days['2026-03-20'] } }),
@@ -93,6 +116,53 @@ test('changes list new apps and newly granted sensitive or special access', () =
   assert.deepEqual(unknown.newGrants[0].labels, ['Read calendar events', 'Camera'])
   assert.equal(accessChanges(demoHistory(now).baseline, demoSnapshot(7, now)).newApps[0].name, 'Music')
 })
+
+test('newly readable special access refreshes the visible package baseline', () => {
+  const snapshot = demoSnapshot(7, now)
+  const mail = snapshot.apps.find(app => app.name === 'Mail')!
+  const baseline = takeBaseline({ ...snapshot, unavailableSpecialAccess: ['device-admin'] })
+  const current = {
+    ...snapshot,
+    unavailableSpecialAccess: [],
+    apps: snapshot.apps.map(app => app.id === mail.id ? { ...app, specialAccess: ['device-admin' as const] } : app),
+  }
+  const changes = accessChanges(baseline, current)
+  assert.deepEqual(changes.newGrants, [])
+  assert.deepEqual(changes.refreshedBaseline?.unknownSpecial, [])
+  assert.ok(changes.refreshedBaseline?.apps[keyFor(mail)]?.includes('device-admin'))
+})
+
+test('newly readable access stays unknown for baseline packages that are absent', () => {
+  const snapshot = demoSnapshot(7, now)
+  const absent = snapshot.apps.at(-1)!
+  const baseline = takeBaseline({ ...snapshot, unavailableSpecialAccess: ['device-admin'] })
+  const availableWithoutAbsent = {
+    ...snapshot,
+    unavailableSpecialAccess: [],
+    apps: snapshot.apps.slice(0, -1),
+  }
+  const first = accessChanges(baseline, availableWithoutAbsent).refreshedBaseline!
+  assert.deepEqual(first.unknownSpecialApps?.[absent.packages[0]], ['device-admin'])
+  const returnedWithExistingGrant = {
+    ...snapshot,
+    apps: snapshot.apps.map(app => app.id === absent.id ? { ...app, specialAccess: ['device-admin' as const] } : app),
+  }
+  const existingGrant = accessChanges(first, returnedWithExistingGrant)
+  assert.deepEqual(existingGrant.newGrants, [])
+  assert.ok(existingGrant.refreshedBaseline?.apps[absent.packages[0]]?.includes('device-admin'))
+
+  const returnedWithoutGrant = accessChanges(first, snapshot)
+  assert.deepEqual(returnedWithoutGrant.newGrants, [])
+  assert.equal(returnedWithoutGrant.refreshedBaseline?.unknownSpecialApps?.[absent.packages[0]], undefined)
+  const returnedWithGrant = {
+    ...snapshot,
+    apps: snapshot.apps.map(app => app.id === absent.id ? { ...app, specialAccess: ['device-admin' as const] } : app),
+  }
+  assert.deepEqual(accessChanges(returnedWithoutGrant.refreshedBaseline!, returnedWithGrant)
+    .newGrants.map(entry => entry.labels), [['Device admin']])
+})
+
+const keyFor = (app: { packages: string[] }) => app.packages.join(',')
 
 test('background spikes need a doubling of at least 50 MB on networks measured both times', () => {
   const { apps } = demoSnapshot(7, now)

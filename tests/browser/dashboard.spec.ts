@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test'
 import type { Page, TestInfo } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
+import { takeBaseline } from '../../src/history'
 import { demoSnapshot } from '../../src/traffic'
 
 test('browser starts honestly empty and makes no third-party requests', async ({ page }) => {
@@ -216,7 +217,7 @@ test('demo permissions summarize sensitive access and filter by category or perm
   await expect(names.first()).toHaveText('Streamline')
 })
 
-type NativeOptions = { denied?: boolean; fail?: boolean; failStoppingAlerts?: boolean; holdAlertStatus?: boolean; noVpn?: boolean; unavailable?: boolean; payload?: unknown }
+type NativeOptions = { denied?: boolean; fail?: boolean; failStoppingAlerts?: boolean; holdAlertStatus?: boolean; noVpn?: boolean; unavailable?: boolean; unavailableUsage?: boolean; payload?: unknown }
 type NativeWindow = { nativeCalls: { plugin: string; method: string; args: unknown }[]; nextRead?: 'hold' | 'fail' | 'busy'; release?: () => void; releaseAlertStatus?: () => void; setBlockingState?: (state: unknown) => void }
 
 async function mockNative(page: Page, platform: 'android' | 'ios', options: NativeOptions = {}) {
@@ -225,7 +226,7 @@ async function mockNative(page: Page, platform: 'android' | 'ios', options: Nati
   snapshot.accessGranted = !options.denied
   if (options.denied) snapshot.apps.forEach(app => { app.days = [] })
   if (options.unavailable) snapshot.unavailableNetworks = ['mobile']
-  await page.addInitScript(({ platform, payload, fail, failStoppingAlerts, holdAlertStatus, noVpn }) => {
+  await page.addInitScript(({ platform, payload, fail, failStoppingAlerts, holdAlertStatus, noVpn, unavailableUsage }) => {
     const target = window as unknown as Record<string, unknown> & NativeWindow
     target.CapacitorCustomPlatform = { name: platform }
     target.nativeCalls = []
@@ -255,7 +256,7 @@ async function mockNative(page: Page, platform: 'android' | 'ios', options: Nati
           // The latest periods carry 1.6 GB of mobile background traffic for the first app, the earlier week none.
           const recent = (args as { end: number }).end > Date.now() - 86_400_000
           const mobile = recent ? 1.6 * 1024 ** 3 : 0
-          return { accessGranted: true, unavailableNetworks: [], apps: [{ id: 'demo-0', wifi: 0, mobile: Math.round(mobile), wifiSent: 0,
+          return { accessGranted: true, unavailableNetworks: unavailableUsage ? ['mobile'] : [], apps: [{ id: 'demo-0', wifi: 0, mobile: Math.round(mobile), wifiSent: 0,
             mobileSent: 0, wifiBackground: 0, mobileBackground: Math.round(mobile), wifiBackgroundSent: 0, mobileBackgroundSent: 0 }] }
         }
         if (method !== 'getSnapshot') return undefined
@@ -269,7 +270,7 @@ async function mockNative(page: Page, platform: 'android' | 'ios', options: Nati
       },
     }
   }, { platform, payload: options.payload ?? snapshot, fail: options.fail, failStoppingAlerts: options.failStoppingAlerts,
-    holdAlertStatus: options.holdAlertStatus, noVpn: options.noVpn })
+    holdAlertStatus: options.holdAlertStatus, noVpn: options.noVpn, unavailableUsage: options.unavailableUsage })
 }
 
 const nextRead = (page: Page, next: NativeWindow['nextRead']) =>
@@ -597,6 +598,55 @@ test('history comparisons skip a missing billing cycle', async ({ page }) => {
   await expect(panel(page, 'History').locator('tbody tr').first().locator('td').last()).toHaveText('—')
 })
 
+test('history comparisons exclude partial days from daily averages and show their coverage', async ({ page }) => {
+  await mockNative(page, 'android', { denied: true })
+  await page.clock.install({ time: new Date('2026-03-20T12:00:00Z') })
+  await page.addInitScript(() => {
+    const day = (partial: boolean, mobile: number) => ({ partial, unavailable: [], apps: { 'example.demo.socialclub': [0, mobile] } })
+    localStorage.setItem('xbb.history', JSON.stringify({
+      version: 1,
+      names: { 'example.demo.socialclub': 'Social Club' },
+      days: {
+        '2026-03-20': day(true, 10_000),
+        '2026-03-19': day(false, 200),
+        '2026-02-15': day(false, 100),
+      },
+      baseline: { takenAt: '2026-03-20T12:00:00Z', unknownSpecial: [], apps: { 'example.demo.socialclub': [] } },
+    }))
+  })
+  await page.goto('/')
+  await openPlan(page)
+  await page.getByLabel('Recorded history').check()
+  const rows = panel(page, 'History').locator('tbody tr')
+  await expect(rows).toHaveCount(2)
+  await expect(rows.first().locator('td').first()).toHaveText('1 complete, 1 partial of 20')
+  await expect(rows.first().locator('td').last()).toHaveText('+100% per day')
+})
+
+test('newly available special access is added to the saved history baseline', async ({ page }) => {
+  const snapshot = demoSnapshot(7)
+  const baseline = takeBaseline({ ...snapshot, unavailableSpecialAccess: ['device-admin'] })
+  const mail = snapshot.apps.find(app => app.name === 'Mail')!
+  mail.specialAccess = [...mail.specialAccess, 'device-admin']
+  snapshot.unavailableSpecialAccess = []
+  await mockNative(page, 'android', { payload: snapshot })
+  await page.addInitScript(baseline => {
+    localStorage.setItem('xbb.history', JSON.stringify({
+      version: 1,
+      names: {},
+      days: {},
+      baseline,
+    }))
+  }, baseline)
+  await page.goto('/')
+  await openPlan(page)
+  await expect(panel(page, 'What changed')).toContainText('No new apps or sensitive access.')
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('xbb.history')!).baseline)).toMatchObject({
+    unknownSpecial: [],
+    apps: { 'example.demo.mail': expect.arrayContaining(['device-admin']) },
+  })
+})
+
 test('plan controls remain available after a snapshot read fails', async ({ page }) => {
   await mockNative(page, 'android', { fail: true })
   await page.addInitScript(() => localStorage.setItem('xbb.plan', JSON.stringify({
@@ -651,14 +701,17 @@ test('plan removal clears native alerts before deleting local plan data', async 
 })
 
 for (const platform of ['web', 'ios'] as const) {
-  test(`${platform} removes a locally saved plan without an Android bridge`, async ({ page }) => {
+  test(`${platform} saves and removes a locally saved plan without an Android bridge`, async ({ page }) => {
     if (platform === 'ios') await mockNative(page, 'ios')
     await page.goto('/')
     await openPlan(page)
     await page.getByLabel('Mobile allowance (GB)').fill('2')
+    await page.getByLabel(/Notify me/).check()
     await page.getByRole('button', { name: 'Save plan' }).click()
+    await expect(page.locator('.plan-message')).toContainText('Plan saved on this device.')
+    await expect(page.locator('.plan-message')).toContainText('Notifications are available only in the Android app.')
     await expect(page.getByRole('button', { name: 'Remove plan' })).toBeVisible()
-    expect(await page.evaluate(() => localStorage.getItem('xbb.plan'))).not.toBeNull()
+    expect(JSON.parse((await page.evaluate(() => localStorage.getItem('xbb.plan')))!)).toMatchObject({ notify: true })
     const callsBefore = platform === 'ios' ? await callsTo(page, 'savePlan') : []
     await page.getByRole('button', { name: 'Remove plan' }).click()
     await expect(page.locator('.plan-message')).toContainText('Plan removed.')
@@ -666,6 +719,31 @@ for (const platform of ['web', 'ios'] as const) {
     if (platform === 'ios') expect(await callsTo(page, 'savePlan')).toEqual(callsBefore)
   })
 }
+
+for (const platform of ['web', 'ios'] as const) {
+  test(`${platform} deletes local plan and history without an Android bridge`, async ({ page }) => {
+    if (platform === 'ios') await mockNative(page, 'ios')
+    await page.addInitScript(() => localStorage.setItem('xbb.history', 'history'))
+    await page.goto('/')
+    await openPlan(page)
+    await page.getByLabel('Mobile allowance (GB)').fill('2')
+    await page.getByRole('button', { name: 'Save plan' }).click()
+    await expect(page.locator('.plan-message')).toContainText('Plan saved on this device.')
+    await page.getByRole('button', { name: 'Delete all local data' }).click()
+    await page.getByRole('button', { name: 'Delete everything permanently' }).click()
+    await expect(page.locator('.plan-message')).toContainText('All local data deleted.')
+    expect(await page.evaluate(() => [localStorage.getItem('xbb.plan'), localStorage.getItem('xbb.history')])).toEqual([null, null])
+    if (platform === 'ios') expect(await callsTo(page, 'clearLocalData')).toEqual([])
+  })
+}
+
+test('background spikes disclose incomplete network availability', async ({ page }) => {
+  await mockNative(page, 'android', { unavailableUsage: true })
+  await page.goto('/')
+  await openPlan(page)
+  await expect(panel(page, 'What changed')).toContainText('Incomplete comparison')
+  await expect(panel(page, 'What changed')).toContainText('traffic may be omitted')
+})
 
 test('damaged history is reported and never overwritten', async ({ page }) => {
   await mockNative(page, 'android')

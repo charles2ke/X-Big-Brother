@@ -76,8 +76,9 @@ function PlanForm({ plan, apps, demo, onSave, onRemove }: { plan: Plan | null; a
 
 /** Average per recorded day against the previous cycle, only when both cycles measured mobile data. */
 function comparison(current: HistoryPeriod, previous?: HistoryPeriod): string {
-  if (!previous || current.mobile === null || previous.mobile === null || previous.mobile === 0) return '—'
-  const change = Math.round((current.mobile / current.recorded) / (previous.mobile / previous.recorded) * 100 - 100)
+  if (!previous || current.completeRecorded === 0 || previous.completeRecorded === 0
+    || current.completeMobile === null || previous.completeMobile === null || previous.completeMobile === 0) return '—'
+  const change = Math.round((current.completeMobile / current.completeRecorded) / (previous.completeMobile / previous.completeRecorded) * 100 - 100)
   return `${change > 0 ? '+' : ''}${change}% per day`
 }
 
@@ -189,6 +190,7 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
   const changes = useMemo(() => history && snapshot ? accessChanges(history.baseline, snapshot) : null, [history, snapshot])
   const current = reads?.key === readKey ? reads : null
   const spikes = useMemo(() => current && snapshot ? backgroundSpikes(snapshot.apps, current.prior, current.recent) : null, [current, snapshot])
+  const backgroundIncomplete = current !== null && [current.prior, current.recent].some(read => !read.accessGranted || read.unavailableNetworks.length > 0)
   const periods = useMemo(() => history ? historyPeriods(history, resetDay ?? 1) : [], [history, resetDay])
 
   const apps = snapshot?.apps ?? []
@@ -207,6 +209,10 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
     if (demo) { setPlan(next); say('Sample plan updated. Nothing was stored.'); return }
     if (!savePlan(next)) { say('The plan could not be stored on this device.', true); return }
     setPlan(next)
+    if (!native) {
+      say(next.notify ? 'Plan saved on this device. Notifications are available only in the Android app.' : 'Plan saved on this device.')
+      return
+    }
     const request = ++alertStatusRequest.current
     alertMutations.current++
     try {
@@ -244,7 +250,9 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
   const deleteAll = async () => {
     setConfirming(null)
     if (!demo) {
-      try { await TrafficMonitor.clearLocalData() } catch { say('Android could not delete everything. Try again, or clear this app’s storage in Settings.', true); return }
+      if (native) {
+        try { await TrafficMonitor.clearLocalData() } catch { say('Android could not delete everything. Try again, or clear this app’s storage in Settings.', true); return }
+      }
       removeStored('all')
       onStored({ history: null, damaged: false, failed: false })
     }
@@ -328,9 +336,12 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
       </>}
       {!snapshot ? <p className="muted">Device data is unavailable, so background traffic cannot be compared.</p>
         : !access ? <p className="muted">Background traffic needs usage access.</p> : !current ? <p className="muted">{readFailed === readKey ? 'Background traffic could not be compared. Refresh to retry.' : 'Comparing background traffic…'}</p>
-        : spikes === null ? <p className="muted">Background traffic could not be compared: network statistics were unavailable.</p>
-          : spikes.length === 0 ? <p>No app at least doubled its background traffic by 50 MB or more.</p>
-            : <ul className="changes">{spikes.map(({ app, before, after }) => <li key={app.id}><span className="badge category">Background spike</span> {app.name}: {bytesLabel(before)} → {bytesLabel(after)}</li>)}</ul>}
+        : <>
+          {backgroundIncomplete && <p className="muted">Incomplete comparison: one or more networks were unavailable for at least one period, so traffic may be omitted.</p>}
+          {spikes === null ? <p className="muted">Background traffic could not be compared: network statistics were unavailable.</p>
+            : spikes.length === 0 ? <p>No app at least doubled its background traffic by 50 MB or more.</p>
+              : <ul className="changes">{spikes.map(({ app, before, after }) => <li key={app.id}><span className="badge category">Background spike</span> {app.name}: {bytesLabel(before)} → {bytesLabel(after)}</li>)}</ul>}
+        </>}
     </Panel>
 
     <Panel title="History" detail="Android keeps limited history. Turn this on to keep daily totals on this device for up to 400 days.">
@@ -347,7 +358,7 @@ export function PlanPage({ snapshot, period, demo, reading, stored, onStored }: 
               <tbody>{periods.map((entry, index) => {
                 const previous = periods[index + 1]
                 const consecutive = previous && Date.parse(`${entry.start}T00:00:00Z`) - Date.parse(`${previous.end}T00:00:00Z`) === DAY
-                return <tr key={entry.start}><th>{entry.start} – {entry.end}</th><td>{entry.recorded} of {entry.length}</td><td>{known(entry.wifi)}</td><td>{known(entry.mobile)}</td><td>{comparison(entry, consecutive ? previous : undefined)}</td></tr>
+                return <tr key={entry.start}><th>{entry.start} – {entry.end}</th><td>{entry.completeRecorded} complete, {entry.partial} partial of {entry.length}</td><td>{known(entry.wifi)}</td><td>{known(entry.mobile)}</td><td>{comparison(entry, consecutive ? previous : undefined)}</td></tr>
               })}</tbody></table></div>
             <p className="muted">Estimates for visible apps, including excluded ones. Days without records are missing, not zero. UTC days can differ from your local billing days.</p></>}
       {(history || (!demo && stored.damaged)) && (confirming === 'history'

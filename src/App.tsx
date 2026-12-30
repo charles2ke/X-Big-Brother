@@ -1,7 +1,7 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { DeviceSettings, platform, TrafficMonitor } from './native'
-import { hasGaps, recordSnapshot } from './history'
+import { accessChanges, hasGaps, recordSnapshot } from './history'
 import { allowedCategories, allowedSpecialAccess, categorySummary, groupPermissions, permissionCategory, specialAccess, specialAccessSummary } from './permissions'
 import type { CategoryCount, CategoryId, SpecialAccessId } from './permissions'
 import { PlanPage } from './PlanPage'
@@ -187,7 +187,9 @@ function App() {
         const history = storedRef.current.history
         if (current === request.current && history) {
           const next = recordSnapshot(history, data, days)
-          updateStored({ history: next, damaged: false, failed: !saveHistory(next) })
+          const refreshedBaseline = accessChanges(history.baseline, data).refreshedBaseline
+          const updated = refreshedBaseline ? { ...next, baseline: refreshedBaseline } : next
+          updateStored({ history: updated, damaged: false, failed: !saveHistory(updated) })
         }
         if (days !== period) {
           const shown = new Set(dayKeys(period, new Date(data.generatedAt)))

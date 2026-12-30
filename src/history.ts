@@ -1,4 +1,5 @@
 import { allowedSpecialAccess, permissionCategory } from './permissions.ts'
+import type { SpecialAccessId } from './permissions.ts'
 import { cycleOfDate } from './plan.ts'
 import type { UsageRead } from './snapshot.ts'
 import { dayKeys, demoSnapshot } from './traffic.ts'
@@ -13,7 +14,13 @@ export interface HistoryDay {
   apps: Record<string, [number, number]>
 }
 /** What was installed and allowed when the user last reviewed changes. */
-export interface Baseline { takenAt: string; unknownSpecial: string[]; apps: Record<string, string[]> }
+export interface Baseline {
+  takenAt: string
+  unknownSpecial: string[]
+  apps: Record<string, string[]>
+  /** Special access still unknown for packages that were absent when it became readable. */
+  unknownSpecialApps?: Record<string, string[]>
+}
 export interface History {
   version: 1
   names: Record<string, string>
@@ -67,8 +74,8 @@ export function recordSnapshot(history: History, snapshot: Snapshot, period: 7 |
     replaced.add(date)
     const retained = Object.fromEntries(Object.entries(old?.apps ?? {}).filter(([key]) => removed(key)))
     days[date] = {
-      partial: date === today,
-      unavailable: Object.keys(retained).length > 0
+      partial: date === today || (old?.partial === true && Object.keys(retained).length > 0),
+      unavailable: Object.keys(old?.apps ?? {}).some(removed)
         ? [...new Set([...(old?.unavailable ?? []), ...snapshot.unavailableNetworks])]
         : [...snapshot.unavailableNetworks],
       // Android drops uninstalled apps from its inventory; keep what was recorded for them.
@@ -83,7 +90,11 @@ export function recordSnapshot(history: History, snapshot: Snapshot, period: 7 |
     }
   }
   const used = new Set(Object.values(days).flatMap(day => Object.keys(day.apps)))
-  return { ...history, days, names: Object.fromEntries(Object.entries(names).filter(([key]) => used.has(key))) }
+  return {
+    ...history,
+    days,
+    names: Object.fromEntries(Object.entries(names).filter(([key]) => used.has(key))),
+  }
 }
 
 export interface HistoryPeriod {
@@ -92,9 +103,14 @@ export interface HistoryPeriod {
   end: string
   recorded: number
   length: number
+  completeRecorded: number
+  partial: number
   /** Totals over recorded days, or null when any of them lacks that network. */
   wifi: number | null
   mobile: number | null
+  /** Totals over complete days, or null when any complete day lacks that network. */
+  completeWifi: number | null
+  completeMobile: number | null
 }
 
 /** Recorded totals per billing cycle, newest first. */
@@ -109,28 +125,70 @@ export function historyPeriods(history: History, resetDay: number, now = new Dat
     let last = Date.parse(`${start}T00:00:00Z`)
     while (cycleOfDate(new Date(last + DAY).toISOString().slice(0, 10), resetDay) === start) last += DAY
     const end = [new Date(last).toISOString().slice(0, 10), today].sort()[0]
-    const sum = (kind: Transport) => dates.some(date => history.days[date].unavailable.includes(kind)) ? null
-      : dates.reduce((all, date) => Object.values(history.days[date].apps)
+    const completeDates = dates.filter(date => !history.days[date].partial)
+    const sum = (kind: Transport, selected: string[]) => selected.some(date => history.days[date].unavailable.includes(kind)) ? null
+      : selected.reduce((all, date) => Object.values(history.days[date].apps)
         .reduce((day, bytes) => day + bytes[kind === 'wifi' ? 0 : 1], all), 0)
-    return { start, end, recorded: dates.length, wifi: sum('wifi'), mobile: sum('mobile'),
+    return { start, end, recorded: dates.length, completeRecorded: completeDates.length,
+      partial: dates.length - completeDates.length,
+      wifi: sum('wifi', dates), mobile: sum('mobile', dates),
+      completeWifi: sum('wifi', completeDates), completeMobile: sum('mobile', completeDates),
       length: Math.round((Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / DAY) + 1 }
   }).reverse()
 }
 
-export interface AccessChanges { newApps: AppUsage[]; newGrants: { app: AppUsage; labels: string[] }[] }
+export interface AccessChanges {
+  newApps: AppUsage[]
+  newGrants: { app: AppUsage; labels: string[] }[]
+  /** Baseline update when a previously unread special-access kind becomes readable. */
+  refreshedBaseline: Baseline | null
+}
 
 /** Apps and sensitive access that were absent from the baseline. */
 export function accessChanges(baseline: Baseline, snapshot: Snapshot): AccessChanges {
-  const known = new Map<string, Set<string>>()
+  const unavailable = new Set<string>(snapshot.unavailableSpecialAccess)
+  const currentByPackage = new Map(snapshot.apps.flatMap(app => app.packages.map(name => [name, app] as const)))
+  const unknownSpecialApps: Record<string, string[]> = Object.fromEntries(Object.entries(baseline.unknownSpecialApps ?? {}))
+  const globalAvailable = baseline.unknownSpecial.filter(id => !unavailable.has(id))
+  const refreshedApps: Record<string, string[]> = {}
+  let refreshed = globalAvailable.length > 0
   for (const [key, grants] of Object.entries(baseline.apps)) {
+    for (const name of key.split(',')) {
+      const current = currentByPackage.get(name)
+      const unresolved = unknownSpecialApps[name] ?? []
+      const resolve = current ? unresolved.filter(id => !unavailable.has(id)) : []
+      const refreshIds = [...new Set([...(current ? globalAvailable : []), ...resolve])]
+      if (!current && globalAvailable.length > 0) {
+        unknownSpecialApps[name] = [...new Set([...unresolved, ...globalAvailable])]
+      } else if (resolve.length > 0) {
+        unknownSpecialApps[name] = unresolved.filter(id => !resolve.includes(id))
+        if (unknownSpecialApps[name].length === 0) delete unknownSpecialApps[name]
+      }
+      if (resolve.length > 0) refreshed = true
+      refreshedApps[name] = refreshIds.length === 0 ? grants
+        : [...grants.filter(id => !refreshIds.includes(id)),
+          ...refreshIds.filter(id => current!.specialAccess.includes(id as SpecialAccessId))]
+    }
+  }
+  const refreshedBaseline: Baseline | null = !refreshed ? null : {
+    ...baseline,
+    unknownSpecial: baseline.unknownSpecial.filter(id => unavailable.has(id)),
+    unknownSpecialApps,
+    apps: refreshedApps,
+  }
+  const effectiveBaseline = refreshedBaseline ?? baseline
+  const known = new Map<string, Set<string>>()
+  for (const [key, grants] of Object.entries(effectiveBaseline.apps)) {
     for (const name of key.split(',')) known.set(name, new Set(grants))
   }
-  const result: AccessChanges = { newApps: [], newGrants: [] }
+  const result: AccessChanges = { newApps: [], newGrants: [], refreshedBaseline }
   for (const app of snapshot.apps) {
     const before = app.packages.map(name => known.get(name)).filter(grants => grants !== undefined)
     if (before.length === 0) { result.newApps.push(app); continue }
     // Access that could not be read for the baseline may have been there all along.
-    const added = (id: string) => !baseline.unknownSpecial.includes(id) && !before.some(grants => grants.has(id))
+    const added = (id: string) => !effectiveBaseline.unknownSpecial.includes(id)
+      && !app.packages.some(name => effectiveBaseline.unknownSpecialApps?.[name]?.includes(id))
+      && !before.some(grants => grants.has(id))
     const labels = [
       ...app.permissions.filter(entry => entry.granted && permissionCategory(entry.id) && added(entry.id)).map(entry => entry.label),
       ...allowedSpecialAccess(app).filter(entry => added(entry.id)).map(entry => entry.label),
@@ -170,12 +228,16 @@ export function parseHistory(text: string): History | null {
   try { raw = JSON.parse(text) } catch { return null }
   if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.names) || !isRecord(raw.days) || !isRecord(raw.baseline)) return null
   const { baseline } = raw
+  const isCounterMap = (value: unknown) => isRecord(value)
+    && Object.values(value).every(bytes => Array.isArray(bytes) && bytes.length === 2 && bytes.every(isBytes))
   const valid = Object.values(raw.names).every(name => typeof name === 'string')
     && Object.entries(raw.days).every(([date, day]) => /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(date))
       && isRecord(day) && typeof day.partial === 'boolean' && isStrings(day.unavailable) && isRecord(day.apps)
-      && Object.values(day.apps).every(bytes => Array.isArray(bytes) && bytes.length === 2 && bytes.every(isBytes)))
+      && isCounterMap(day.apps))
     && typeof baseline.takenAt === 'string' && !Number.isNaN(Date.parse(baseline.takenAt))
     && isStrings(baseline.unknownSpecial) && isRecord(baseline.apps) && Object.values(baseline.apps).every(isStrings)
+    && (baseline.unknownSpecialApps === undefined || (isRecord(baseline.unknownSpecialApps)
+      && Object.values(baseline.unknownSpecialApps).every(isStrings)))
   return valid ? raw as unknown as History : null
 }
 

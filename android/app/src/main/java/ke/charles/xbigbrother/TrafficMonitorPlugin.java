@@ -495,7 +495,7 @@ public class TrafficMonitorPlugin extends Plugin {
             if (!folder.mkdirs() && !folder.isDirectory()) {
                 throw new IOException("No report folder");
             }
-            File file = new File(folder, filename);
+            File file = createReportFile(folder, filename);
             try (FileOutputStream output = new FileOutputStream(file)) {
                 output.write(content.getBytes(StandardCharsets.UTF_8));
             }
@@ -510,6 +510,11 @@ public class TrafficMonitorPlugin extends Plugin {
 
     private File reports() {
         return new File(getContext().getCacheDir(), "reports");
+    }
+
+    static File createReportFile(File folder, String filename) throws IOException {
+        int extension = filename.lastIndexOf('.');
+        return File.createTempFile("report-" + filename.substring(0, extension) + "-", filename.substring(extension), folder);
     }
 
     private void deleteReports() throws IOException {
