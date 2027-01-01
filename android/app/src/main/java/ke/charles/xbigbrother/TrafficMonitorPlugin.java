@@ -103,13 +103,13 @@ public class TrafficMonitorPlugin extends Plugin {
                         // Android 10+ supports a null subscriber ID for aggregate mobile queries.
                         // On older releases we refuse to request phone identifiers/READ_PHONE_STATE.
                         mobile = null;
-                        warnings.add("Mobile usage is unavailable on Android 7–9 without phone identifiers, "
+                        warnings.add("Mobile usage is unavailable on Android 8–9 without phone identifiers, "
                             + "which this app does not request. Mobile totals are unknown, not zero.");
                     } else {
                         mobile = queryTransport(manager, ConnectivityManager.TYPE_MOBILE, window, warnings);
                     }
                     // Any failed day invalidates this transport's totals for the entire snapshot.
-                    // The other transport remains usable, including on Android 7–9.
+                    // The other transport remains usable, including on Android 8–9.
                     TrafficData.updateAvailability(unavailableNetworks, wifi, mobile);
                     for (AppGroup group : groups.values()) {
                         long[] bytes = TrafficData.dayCounters(group.uid, wifi, mobile);

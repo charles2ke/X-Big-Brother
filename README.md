@@ -11,7 +11,7 @@
 
 ## Quick start
 
-Requires Node.js 22.13+ and npm.
+Requires Node.js 24+ and npm.
 
 ```sh
 npm ci
@@ -30,6 +30,7 @@ The browser opens an honest unavailable-data state, because a web page cannot re
 | Build and run the iOS app | [iOS](#ios) |
 | Run checks locally | [Tests and CI](#tests-and-ci) |
 | Cut a release | [Publish packages and release](#publish-packages-and-release) |
+| Contribute | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Report a vulnerability | [SECURITY.md](SECURITY.md) |
 
 ## Using the dashboard
@@ -64,7 +65,7 @@ The browser opens an honest unavailable-data state, because a web page cannot re
 
 - Android uses `NetworkStatsManager.querySummary` on a background worker, one query per network per UTC day. Received (rx) and sent (tx) bytes are reported separately; totals are their sum.
 - Each statistics bucket also carries Android’s app state. Buckets marked foreground count as **Foreground** and all others as **Background**. Android decides the state, so an app running a foreground service counts as foreground while off screen. Background traffic is not evidence of misuse: syncing, notifications, and downloads legitimately run there.
-- Android 7–9 expose Wi-Fi only here: mobile queries would need phone identifiers, which this app deliberately does not request. On Android 10+, a null subscriber ID requests aggregate mobile statistics without reading SIM identifiers.
+- Android 8–9 expose Wi-Fi only here: mobile queries would need phone identifiers, which this app deliberately does not request. On Android 10+, a null subscriber ID requests aggregate mobile statistics without reading SIM identifiers.
 - Totals cover **visible launcher apps in the current profile**, not device totals. Hidden/system apps, uninstalled apps, and other profiles may be missing. Package visibility is limited rather than requesting `QUERY_ALL_PACKAGES`.
 - Shared-UID packages form one app group to avoid double-counting. Their traffic cannot be separated; hidden siblings may contribute. Permissions are combined across the visible packages in the group.
 - Network statistics can lag, use coarse reporting buckets, vary by OS/OEM, and differ from carrier bills. Daily values are OS estimates, not exact packet timestamps. VPN, tethering, dual-SIM, and work-profile attribution depend on Android.
@@ -89,7 +90,7 @@ Pushes to `main` publish `dist/` to GitHub Pages via `.github/workflows/pages.ym
 
 ## Android
 
-Requires Android Studio, JDK 21, and the Android SDK matching `android/variables.gradle` (compile/target SDK 36). Minimum Android version is 7.0 / API 24 with Android System WebView 89+; Android 10+ is recommended for both networks.
+Requires Android Studio, JDK 21, and the Android SDK matching `android/variables.gradle` (compile/target SDK 37). Minimum Android version is 8.0 / API 26 with Android System WebView 89+; Android 10+ is recommended for both networks.
 
 ```sh
 npm ci
@@ -112,7 +113,7 @@ Set `JAVA_HOME` to JDK 21 and `ANDROID_HOME` to your SDK, or configure an untrac
 
 ## iOS
 
-Requires macOS, Xcode with iOS 15+ SDK support compatible with Capacitor 8, and an Apple development team for physical-device signing. Linux cannot compile/sign the iOS app.
+Requires macOS, Xcode with Swift 6 and iOS 16+ SDK support compatible with Capacitor 9, and an Apple development team for physical-device signing. Linux cannot compile/sign the iOS app.
 
 ```sh
 npm ci
@@ -150,6 +151,17 @@ GitHub Actions runs these checks, Android build/unit tests/lint, and an unsigned
 
 Before releasing, test on physical Android devices (usage granted/denied/revoked, Wi-Fi/mobile activity, multiple SIMs, shared UIDs, refresh after permission changes) and iOS (Settings navigation, background/foreground, safe-area layout). The app has not been certified for store distribution; store disclosures, branding/signing, and device validation remain release responsibilities.
 
+### Production readiness scope
+
+- **Dependencies:** direct npm dependencies are pinned and locked; Dependabot checks npm, Gradle, and GitHub Actions weekly. CI fails on high or critical npm advisories.
+- **CI and security scanning:** pull requests run lint, unit/browser tests, builds, and native checks. GitHub's default CodeQL setup is currently enabled. The repository-managed CodeQL matrix is gated off to avoid conflicting SARIF uploads; a maintainer must switch CodeQL to advanced setup and set the `CODEQL_ADVANCED_SETUP` repository variable to `true` before enabling that workflow.
+- **Secrets:** the app requires no credentials or runtime secrets. Release artifacts are unsigned; keep any future signing material in a secret store, never in the repository.
+- **Security review:** the app has no accounts, backend API, or database, so server authentication/authorization and database controls are not applicable. Android access is user-granted through system settings, and native bridge data is validated before display.
+- **Observability and environments:** centralized logs, metrics, service health endpoints, and server-side environment separation are not applicable to this offline client. Errors stay on-device and offer recovery; no error telemetry is sent.
+- **Performance and reliability:** server timeouts, retries, and graceful server shutdown are not applicable. Refresh failures can be retried, native reads run off the UI thread, and browser tests include a 300-app inventory. Real-device/OEM validation remains a release check.
+- **Documentation:** this README, [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) describe setup, architecture, release responsibilities, and vulnerability reporting. A `LICENSE` is intentionally not supplied until the maintainer selects the project’s legal terms.
+- **Releases:** tagged builds are versioned and include package checksums. Published change notes are available for [v1.3](https://github.com/charles2ke/X-Big-Brother/releases/tag/v1.3) and [v1.4](https://github.com/charles2ke/X-Big-Brother/releases/tag/v1.4); maintainers should summarize changes in future release notes. The release workflow publishes only the web bundle and unsigned Android packages; the unsigned iOS simulator build is a CI check, not a published release artifact. Bit-for-bit reproducibility is not applicable to this milestone: reproducible-build infrastructure is not part of this client-readiness scope. iOS store publishing is not configured. Signed/store-ready distribution remains out of scope until release owners provide signing, disclosure, and device-validation decisions.
+
 ## Publish packages and release
 
 `.github/workflows/release.yml` packages a release after the same checks CI runs. Push a `vMAJOR.MINOR.PATCH` tag (or start the workflow manually with a version to build packages without publishing):
@@ -176,7 +188,7 @@ Android packages are **unsigned**: sign them with your own keystore before distr
 - `.github/workflows/ci.yml`: repeatable validation and screenshot artifacts.
 - `.github/workflows/pages.yml`: static web deployment to GitHub Pages.
 - `.github/workflows/release.yml`: tagged release packaging and publishing.
-- `.github/workflows/codeql.yml`: CodeQL security analysis of the Swift iOS sources on macOS (pushes and PRs to `main`, weekly, or manual).
+- `.github/workflows/codeql.yml`: CodeQL analysis of Actions, JavaScript/TypeScript, Java/Kotlin, and Swift (pushes to `main`, pull requests, weekly, or manual).
 
 ## Privacy and security
 
