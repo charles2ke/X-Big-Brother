@@ -63,7 +63,7 @@ The browser opens an honest unavailable-data state, because a web page cannot re
 
 - Android uses `NetworkStatsManager.querySummary` on a background worker, one query per network per UTC day. Received (rx) and sent (tx) bytes are reported separately; totals are their sum.
 - Each statistics bucket also carries Android’s app state. Buckets marked foreground count as **Foreground** and all others as **Background**. Android decides the state, so an app running a foreground service counts as foreground while off screen. Background traffic is not evidence of misuse: syncing, notifications, and downloads legitimately run there.
-- Android 7–9 expose Wi-Fi only here: mobile queries would need phone identifiers, which this app deliberately does not request. On Android 10+, a null subscriber ID requests aggregate mobile statistics without reading SIM identifiers.
+- Android 8–9 expose Wi-Fi only here: mobile queries would need phone identifiers, which this app deliberately does not request. On Android 10+, a null subscriber ID requests aggregate mobile statistics without reading SIM identifiers.
 - Totals cover **visible launcher apps in the current profile**, not device totals. Hidden/system apps, uninstalled apps, and other profiles may be missing. Package visibility is limited rather than requesting `QUERY_ALL_PACKAGES`.
 - Shared-UID packages form one app group to avoid double-counting. Their traffic cannot be separated; hidden siblings may contribute. Permissions are combined across the visible packages in the group.
 - Network statistics can lag, use coarse reporting buckets, vary by OS/OEM, and differ from carrier bills. Daily values are OS estimates, not exact packet timestamps. VPN, tethering, dual-SIM, and work-profile attribution depend on Android.
@@ -88,7 +88,7 @@ Pushes to `main` publish `dist/` to GitHub Pages via `.github/workflows/pages.ym
 
 ## Android
 
-Requires Android Studio, JDK 21, and the Android SDK matching `android/variables.gradle` (compile/target SDK 37). Minimum Android version is 7.0 / API 24 with Android System WebView 89+; Android 10+ is recommended for both networks.
+Requires Android Studio, JDK 21, and the Android SDK matching `android/variables.gradle` (compile/target SDK 37). Minimum Android version is 8.0 / API 26 with Android System WebView 89+; Android 10+ is recommended for both networks.
 
 ```sh
 npm ci
